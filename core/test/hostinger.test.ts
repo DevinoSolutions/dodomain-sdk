@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { test } from "node:test";
+import { addressWriteCases } from "./address-write-cases.ts";
+
 import {
   applyHostingerRecords,
   buildHostingerAuthorizeUrl,
@@ -486,3 +488,23 @@ test("a record set the zone already has goes out without our TTL; a new set keep
   );
   assert.equal("ttl" in zone.written[0]!.zone[0]!, false);
 });
+
+for (const scenario of addressWriteCases) {
+  test(`hostinger address set: ${scenario.name}`, async () => {
+    const mock = apexZone(
+      scenario.existing.map((row) => ({
+        name: row.name,
+        type: row.type,
+        records: [{ content: row.value }],
+      })),
+    );
+    const outcome = await applyHostingerRecords(
+      { ...input, records: scenario.requested },
+      mock.fetcher,
+    );
+    assert.equal(outcome.ok, !scenario.conflict);
+    if (!outcome.ok) assert.equal(outcome.error.message, "Hostinger conflict failed");
+    assert.equal(mock.written.length, scenario.writes);
+    assert.equal(mock.calls.at(-1), "revoke");
+  });
+}

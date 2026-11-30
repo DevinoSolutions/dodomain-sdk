@@ -19,7 +19,11 @@
 //
 // Pure data, no `node:` imports, no env (scripts/check-core-config-bans.sh).
 
-import type { DomainConnectSessionRecordType, RecordType } from "./record-capabilities.ts";
+import {
+  DOMAIN_CONNECT_TEMPLATE_TTL,
+  type DomainConnectSessionRecordType,
+  type RecordType,
+} from "./record-capabilities.ts";
 
 /** The record types the JSON templates are written in: the session record
  * types (SRV, NS and CAA included, which only the `dns-records` slots declare
@@ -203,9 +207,8 @@ export interface DomainConnectTemplate {
   records: readonly DomainConnectTemplateRecordShape[];
 }
 
-/** TTL every template record carries — one value, so the JSON and the
- * rendered twin can't disagree. */
-export const DOMAIN_CONNECT_TEMPLATE_TTL = 3600;
+// The TTL every template record carries lives in record-capabilities.ts
+// (DOMAIN_CONNECT_TEMPLATE_TTL), the one value the approval panel shows too.
 
 /** The fixed prefix of every DoDomain ownership token. Shared with recipes.ts's
  * exported `VERIFY_PREFIX` (same bytes — that export is the public name). */

@@ -61,5 +61,12 @@ export const zDoDomainMessage: z.ZodType<DoDomainMessage> = z.discriminatedUnion
     type: z.literal(MESSAGE_TYPES.POPUP_VERIFIED),
     token: z.string(),
     domain: z.string(),
+    netlifyRevokeUnconfirmed: z.boolean().optional(),
+  }),
+  z.object({
+    type: z.literal(MESSAGE_TYPES.POPUP_EXPIRED),
+    token: z.string(),
+    netlifyRevokeUnconfirmed: z.boolean(),
+    netlifyCheck: z.array(z.number().int().nonnegative()).max(100),
   }),
 ]);

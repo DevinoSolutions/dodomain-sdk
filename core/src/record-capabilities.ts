@@ -52,6 +52,37 @@ export type LookupRecordType = (typeof LOOKUP_RECORD_TYPES)[number];
 /** Address lookups are the resolver operations that expose per-record TTL. */
 export type AddressRecordType = Extract<RecordType, "A" | "AAAA">;
 
+/** Both address families serve the same name; neither may retain a foreign target. */
+export function isAddressRecordType(type: string): type is AddressRecordType {
+  return type === "A" || type === "AAAA";
+}
+
+/**
+ * Additive writers must compare the complete address set at every requested
+ * name, across IPv4 and IPv6. Every existing address must be requested; otherwise
+ * visitors would reach different hosts depending on their address family.
+ * A subset is safe to complete, and an exact set is already present (the writer
+ * skips those members). Names and values are normalized by the provider adapter.
+ */
+export function hasAddressRecordConflict(
+  requested: readonly { name: string; type: string; value: string }[],
+  existing: readonly { name: string; type: string; value: string | null }[],
+): boolean {
+  const addresses = requested.filter((record) => isAddressRecordType(record.type));
+  return existing.some(
+    (record) =>
+      isAddressRecordType(record.type) &&
+      addresses.some((wanted) => wanted.name === record.name) &&
+      !addresses.some(
+        (wanted) =>
+          wanted.name === record.name &&
+          wanted.type === record.type &&
+          record.value !== null &&
+          recordValueMatches(wanted.type, wanted.value, record.value),
+      ),
+  );
+}
+
 /** Canonical equality for complete DNS answer sets, without weakening TXT
  * token comparisons or lower-casing case-sensitive CAA property values. */
 export function canonicalDnsAnswer(type: LookupRecordType, value: string): string {
@@ -87,6 +118,8 @@ export type ConnectWriteTier =
   | "spaceship_api_key"
   | "ovh_consent"
   | "dynadot_oauth"
+  | "netlify_oauth"
+  | "namecheap_oauth"
   | "domain_connect"
   | "manual";
 
@@ -110,6 +143,13 @@ export type ConnectWriteTier =
  *   - dynadot_oauth: the five types the Dynadot adapter (core dynadot.ts) maps to
  *     `set_domain_records` rows (`record_value2` = MX priority). Anything else
  *     stays guided.
+ *   - namecheap_oauth: the five types the Namecheap adapter (core namecheap.ts)
+ *     sends to the MCP tool `dns_records_save` (`address`, `cname`, `value`,
+ *     `exchange` + `preference`). Namecheap also takes SRV, CAA and more, but
+ *     they stay guided until the adapter explicitly supports them.
+ *   - netlify_oauth: the five types the Netlify adapter (core netlify.ts) posts as
+ *     `{type, hostname, value, priority}`. Netlify also takes SRV, CAA and NS,
+ *     but they stay guided until the adapter explicitly supports them.
  *   - domain_connect: only what a published template contains. Membership is
  *     necessary, not sufficient: recipes.ts must still match a template.
  *   - manual: the user adds the records by hand, so every accepted type.
@@ -122,6 +162,8 @@ export const TIER_WRITABLE_TYPES: Readonly<Record<ConnectWriteTier, readonly Rec
   spaceship_api_key: ["A", "AAAA", "CNAME", "TXT", "MX"],
   ovh_consent: ["A", "AAAA", "CNAME", "TXT", "MX"],
   dynadot_oauth: ["A", "AAAA", "CNAME", "TXT", "MX"],
+  netlify_oauth: ["A", "AAAA", "CNAME", "TXT", "MX"],
+  namecheap_oauth: ["A", "AAAA", "CNAME", "TXT", "MX"],
   domain_connect: DOMAIN_CONNECT_TEMPLATE_TYPES,
   manual: RECORD_TYPES,
 };
@@ -174,6 +216,16 @@ export function requiresPriority(type: RecordType): boolean {
   return type === "MX" || type === "SRV";
 }
 
+/** Types whose `value` is a host name (CNAME target, MX exchange, SRV target,
+ * NS server), so the value is held to the same DNS name-length rule as the
+ * record's own name (records.ts `recordNameLengthProblem`). */
+export const HOSTNAME_VALUE_TYPES: readonly RecordType[] = ["CNAME", "MX", "SRV", "NS"];
+
+/** True when `type`'s `value` is a host name (HOSTNAME_VALUE_TYPES). */
+export function valueIsHostname(type: string): boolean {
+  return (HOSTNAME_VALUE_TYPES as readonly string[]).includes(type);
+}
+
 /** The CAA property tags a session may request: the three RFC 8659 defines.
  * Other tags are CA-specific and node:dns drops tags it does not know, so they
  * could never be verified. */
@@ -190,6 +242,151 @@ export interface RecordFields {
   port?: number;
   flags?: number;
   tag?: string;
+}
+
+// ── What the record approval shows (T-20432 r6, security gate r5 Medium) ────
+// The one-click confirm panel is where a customer approves the exact records
+// BEFORE anything leaves for the provider. It used to render type, name, value
+// and an optional priority only, so two SRV records differing only by port, or
+// a CAA `issue` and `issuewild`, looked identical while the writers sent the
+// hidden fields. The per-type field list below is the ONE answer to "which of a
+// record's fields does its type carry", and records.ts `recordDisplayFields`
+// renders every approval surface from it. Exhaustive by construction: the
+// `satisfies` makes a new record type fail typecheck until it has a row, and
+// records.ts asserts every field of the record shape is listed somewhere.
+
+/** A record field beyond its type and name: what the type-specific rows show. */
+export type RecordParameterKey = Exclude<keyof RecordFields, "type">;
+
+/** One type-specific field of a record, in the order the approval shows it. */
+export interface RecordParameterField {
+  key: RecordParameterKey;
+  label: string;
+}
+
+/**
+ * Every type's fields beyond type and name, in presentation order. MX keeps its
+ * long-standing value-then-priority rows; SRV and CAA follow their RFC answer
+ * order (`priority weight port target`, `flags tag value`), which is also the
+ * order every provider's own record editor uses. Every field a type's writers
+ * send is listed (pinned against each writer in
+ * packages/core/test/every-record-field-a-writer-sends-is-on-the-approval-panel.test.ts).
+ */
+export const RECORD_PARAMETER_FIELDS = {
+  A: [{ key: "value", label: "Value" }],
+  AAAA: [{ key: "value", label: "Value" }],
+  CNAME: [{ key: "value", label: "Value" }],
+  TXT: [{ key: "value", label: "Value" }],
+  MX: [
+    { key: "value", label: "Value" },
+    { key: "priority", label: "Priority" },
+  ],
+  SRV: [
+    { key: "priority", label: "Priority" },
+    { key: "weight", label: "Weight" },
+    { key: "port", label: "Port" },
+    { key: "value", label: "Target" },
+  ],
+  CAA: [
+    { key: "flags", label: "Flags" },
+    { key: "tag", label: "Tag" },
+    { key: "value", label: "Value" },
+  ],
+  NS: [{ key: "value", label: "Value" }],
+} as const satisfies Readonly<Record<RecordType, readonly RecordParameterField[]>>;
+
+/** What each CAA property tag authorizes, in a customer's words (RFC 8659 §4). */
+export const CAA_TAG_MEANINGS: Readonly<Record<CaaTag, string>> = {
+  issue: "who may issue certificates",
+  issuewild: "who may issue wildcard certificates",
+  iodef: "where refused requests are reported",
+};
+
+/** The CAA flags bit that makes a property critical (RFC 8659 §4.1). */
+export const CAA_ISSUER_CRITICAL_FLAG = 128;
+
+/** The TTL Cloudflare's create sends when the record names none
+ * (cloudflare/dns.ts createRecord): the tier-1 apply never passes the
+ * session's own, so every record it creates carries this one. */
+export const CLOUDFLARE_CREATE_TTL = 120;
+
+/** TTL every Domain Connect template record carries (domain-connect-
+ * templates.ts): one value, so the JSON and the rendered twin can't disagree,
+ * and the approval shows it from here. */
+export const DOMAIN_CONNECT_TEMPLATE_TTL = 3600;
+
+/**
+ * What a tier's writer does with a session record's TTL, so the approval shows
+ * the TTL the writer actually writes, and who chose it (T-20432 r7, security
+ * gate r6 Low):
+ *   - `requested`: the writer sends the requested TTL as is. Hostinger sends it
+ *     only for a record set the zone does not have yet: with overwrite:false it
+ *     would otherwise rewrite the TTL of a set the customer already owns
+ *     (hostinger.ts hostingerZoneBody), so an existing set keeps its own.
+ *   - `clamped`: the writer moves it to the nearest bound of the provider's
+ *     window (Spaceship's documented 60..3600, spaceship.ts).
+ *   - `fixed`: the writer sends its own TTL, whatever was requested:
+ *     Cloudflare's create CLOUDFLARE_CREATE_TTL, every Domain Connect template
+ *     record DOMAIN_CONNECT_TEMPLATE_TTL. An SPF is the exception on both: it
+ *     merges into the zone's own SPF, whose TTL stays (`spf`: Cloudflare
+ *     updates only the content of an existing SPF, cloudflare/apply.ts; a
+ *     template's SPFM leaves the merged TXT's TTL to the provider).
+ *   - `domain_wide`: the provider keeps ONE TTL for the whole domain, and the
+ *     write sends it back unchanged (Dynadot, dynadot.ts).
+ * Pinned against every writer's body in
+ * every-record-field-a-writer-sends-is-on-the-approval-panel.test.ts.
+ */
+export type TierTtlRule =
+  | { kind: "requested"; existingSetKeepsItsTtl: boolean }
+  | { kind: "clamped"; min: number; max: number }
+  | {
+      kind: "fixed";
+      ttl: number;
+      /** Who chose it, as the approval names it. */
+      setBy: string;
+      /** An SPF value: created at `ttl` on a zone without one, or merged into
+       * the existing SPF, which keeps its TTL (`created_or_kept`); or always
+       * left to the provider (`provider`). */
+      spf: "created_or_kept" | "provider";
+    }
+  | { kind: "domain_wide"; setBy: string };
+
+export const TIER_TTL_RULES: Readonly<Record<ConnectWriteTier, TierTtlRule>> = {
+  cloudflare_oauth: {
+    kind: "fixed",
+    ttl: CLOUDFLARE_CREATE_TTL,
+    setBy: "DoDomain",
+    spf: "created_or_kept",
+  },
+  porkbun_dns_connect: { kind: "requested", existingSetKeepsItsTtl: false },
+  digitalocean_oauth: { kind: "requested", existingSetKeepsItsTtl: false },
+  hostinger_oauth: { kind: "requested", existingSetKeepsItsTtl: true },
+  spaceship_api_key: { kind: "clamped", min: 60, max: 3600 },
+  ovh_consent: { kind: "requested", existingSetKeepsItsTtl: false },
+  dynadot_oauth: { kind: "domain_wide", setBy: "Dynadot" },
+  netlify_oauth: { kind: "requested", existingSetKeepsItsTtl: false },
+  // dns_records_save's `ttl` is 60..3600 (Namecheap MCP Tools Reference), the
+  // same window as Spaceship's: a TTL outside it moves to the nearest bound.
+  namecheap_oauth: { kind: "clamped", min: 60, max: 3600 },
+  domain_connect: {
+    kind: "fixed",
+    ttl: DOMAIN_CONNECT_TEMPLATE_TTL,
+    setBy: "the template",
+    spf: "provider",
+  },
+  manual: { kind: "requested", existingSetKeepsItsTtl: false },
+};
+
+/** The TTL `tier` writes for a record that requested `ttl`: the tier's own for
+ * a `fixed` one (requested or not), null when no number can be named (nothing
+ * requested from a tier that sends only the requested one, or a domain-wide
+ * TTL). An SPF on a `fixed` tier: see recordDisplayFields. */
+export function writtenTtl(tier: ConnectWriteTier, ttl: number | undefined): number | null {
+  const rule = TIER_TTL_RULES[tier];
+  if (rule.kind === "fixed") return rule.ttl;
+  if (rule.kind === "domain_wide" || ttl === undefined) return null;
+  if (rule.kind === "clamped") return Math.min(rule.max, Math.max(rule.min, ttl));
+  return ttl;
 }
 
 /** Why a record of an accepted type is missing a field its type requires. */

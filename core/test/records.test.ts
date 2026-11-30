@@ -3,11 +3,136 @@ import assert from "node:assert/strict";
 
 import {
   composeRecords,
+  dnsNameLengthProblem,
   fqdnFor,
+  MAX_DNS_LABEL_OCTETS,
+  MAX_DNS_NAME_OCTETS,
   recordHostWarnings,
+  recordNameLengthProblem,
   toExpectedRecords,
   zoneRelativeName,
 } from "../src/records.ts";
+import { zCreateKeylessSessionInput, zCreateSessionInput } from "../src/schemas.ts";
+
+// ── DNS name length (T-20432) ───────────────────────────────────────────────
+
+/** A name of exactly `total` characters built from 63-character labels. */
+function nameOfLength(total: number): string {
+  const labels: string[] = [];
+  let remaining = total;
+  while (remaining > 0) {
+    const size = Math.min(MAX_DNS_LABEL_OCTETS, remaining);
+    labels.push("a".repeat(size));
+    remaining -= size + 1;
+  }
+  return labels.join(".");
+}
+
+test("a 63-octet label fits DNS and a 64-octet label does not", () => {
+  assert.equal(dnsNameLengthProblem(`${"r".repeat(63)}.nf.mrneon.online`), null);
+  assert.match(
+    dnsNameLengthProblem(`${"r".repeat(64)}.nf.mrneon.online`) ?? "",
+    /label of 64 characters; a DNS label is at most 63/,
+  );
+  assert.match(dnsNameLengthProblem(`${"r".repeat(70)}.nf.mrneon.online`) ?? "", /label of 70/);
+});
+
+test("a 253-octet name fits DNS, a 254-octet one does not, and one trailing root dot is not counted", () => {
+  assert.equal(nameOfLength(MAX_DNS_NAME_OCTETS).length, 253);
+  assert.equal(dnsNameLengthProblem(nameOfLength(253)), null);
+  assert.equal(dnsNameLengthProblem(`${nameOfLength(253)}.`), null);
+  assert.match(
+    dnsNameLengthProblem(nameOfLength(254)) ?? "",
+    /254 characters long; a DNS name is at most 253/,
+  );
+});
+
+test("IDN labels are measured after punycode, not by their Unicode length", () => {
+  // 58 characters as typed, 65 octets as "xn--" + 57 x "a" + "-" + "kva".
+  const nearLimit = `${"a".repeat(57)}ü`;
+  assert.ok(nearLimit.length < MAX_DNS_LABEL_OCTETS);
+  assert.match(dnsNameLengthProblem(`${nearLimit}.example.com`) ?? "", /label of 65 characters/);
+  // 30 x "ü" is 60 UTF-8 octets but only 36 as punycode: it fits.
+  assert.equal(dnsNameLengthProblem(`${"ü".repeat(30)}.example.com`), null);
+  // The whole name is measured in punycode too: "bücher" counts as 13 ("xn--bcher-kva").
+  const asciiPart = nameOfLength(253 - ".xn--bcher-kva".length);
+  assert.equal(dnsNameLengthProblem(`${asciiPart}.bücher`), null);
+  assert.match(dnsNameLengthProblem(`${asciiPart}a.bücher`) ?? "", /254 characters long/);
+});
+
+test("wildcard, underscore and apex names fit; an empty label and an empty root are told apart", () => {
+  assert.equal(dnsNameLengthProblem("*.example.com"), null);
+  assert.equal(dnsNameLengthProblem("_dmarc.example.com"), null);
+  assert.equal(dnsNameLengthProblem("."), null); // the root, as in a null MX
+  assert.match(dnsNameLengthProblem("a..example.com") ?? "", /empty label/);
+});
+
+test("recordNameLengthProblem checks the composed name and a host-name value, never a TXT value", () => {
+  const domain = "nf.mrneon.online";
+  assert.equal(recordNameLengthProblem({ type: "TXT", host: "@", value: "x" }, domain), null);
+  assert.equal(recordNameLengthProblem({ type: "TXT", host: "*", value: "x" }, domain), null);
+  assert.equal(
+    recordNameLengthProblem({ type: "TXT", host: "r".repeat(70), value: "x" }, domain)?.field,
+    "host",
+  );
+  // The host already carrying the domain is not composed twice.
+  assert.equal(
+    recordNameLengthProblem(
+      { type: "TXT", host: `${"r".repeat(63)}.${domain}`, value: "x" },
+      domain,
+    ),
+    null,
+  );
+  const longLabel = `${"t".repeat(64)}.example.com`;
+  for (const type of ["CNAME", "MX", "SRV", "NS"] as const) {
+    assert.equal(
+      recordNameLengthProblem({ type, host: "www", value: longLabel }, domain)?.field,
+      "value",
+    );
+  }
+  assert.equal(
+    recordNameLengthProblem({ type: "TXT", host: "www", value: "t".repeat(300) }, domain),
+    null,
+  );
+  assert.equal(recordNameLengthProblem({ type: "MX", host: "@", value: "." }, domain), null);
+});
+
+test("session creation refuses an over-long name at the record's field, keyed and keyless", () => {
+  const domain = "nf.mrneon.online";
+  for (const schema of [zCreateSessionInput, zCreateKeylessSessionInput]) {
+    const ok = schema.safeParse({
+      domain,
+      records: [{ type: "TXT", host: "r".repeat(63), value: "proof" }],
+    });
+    assert.equal(ok.success, true);
+    const label = schema.safeParse({
+      domain,
+      records: [
+        { type: "TXT", host: "ok", value: "proof" },
+        { type: "TXT", host: "r".repeat(64), value: "proof" },
+      ],
+    });
+    assert.equal(label.success, false);
+    assert.deepEqual(
+      label.error?.issues.map((i) => i.path),
+      [["records", 1, "host"]],
+    );
+    const total = schema.safeParse({
+      domain,
+      records: [{ type: "TXT", host: nameOfLength(240), value: "p" }],
+    });
+    assert.equal(total.success, false);
+    assert.match(total.error?.issues[0]?.message ?? "", /a DNS name is at most 253/);
+    const target = schema.safeParse({
+      domain,
+      records: [{ type: "CNAME", host: "www", value: `${"t".repeat(64)}.example.com` }],
+    });
+    assert.deepEqual(
+      target.error?.issues.map((i) => i.path),
+      [["records", 0, "value"]],
+    );
+  }
+});
 
 test("fqdnFor treats @ and blank and the bare domain as the apex", () => {
   assert.equal(fqdnFor("@", "acme.com"), "acme.com");

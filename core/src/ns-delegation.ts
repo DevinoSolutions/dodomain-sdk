@@ -30,11 +30,20 @@
 import { NODATA, NOTFOUND } from "node:dns";
 import { randomInt } from "node:crypto";
 import {
+  boundedResolver,
+  cancelOnAbort,
   DEFAULT_DNS_TIMEOUT_MS,
   DEFAULT_DNS_TRIES,
+  dnsCancelledError,
   sharedBoundedResolver,
   udpExchange,
 } from "./dns-defaults.ts";
+
+/** The two recursive lookups the parent search needs. */
+interface ParentLookups {
+  resolveNs(host: string): Promise<string[]>;
+  resolve4(host: string): Promise<string[]>;
+}
 
 const TYPE_NS = 2;
 const TYPE_OPT = 41;
@@ -60,6 +69,15 @@ export interface DelegationDeps {
   dnsTries?: number;
   /** Query ID source (tests pin it). Default: a random 16-bit ID. */
   nextId?: () => number;
+  /**
+   * The caller's whole-operation deadline (dns-defaults.ts "a caller's
+   * whole-operation deadline"). When set, the default lookups run on a resolver
+   * of this call's own (bounded by `dnsTimeoutMs`/`dnsTries`, cancelled on abort)
+   * instead of the shared one, which other callers use and must never be
+   * cancelled, and the default exchange is cancelled on abort too. Injected
+   * lookups are the injector's to bound.
+   */
+  signal?: AbortSignal;
 }
 
 function dnsError(code: string, message: string): Error {
@@ -219,13 +237,24 @@ export async function parentDelegatedNs(
   deps: DelegationDeps = {},
 ): Promise<string[]> {
   const name = normalize(zone);
-  const resolveNs = deps.resolveNs ?? ((h: string) => sharedBoundedResolver().resolveNs(h));
-  const resolve4 = deps.resolve4 ?? ((h: string) => sharedBoundedResolver().resolve4(h));
   const timeoutMs = deps.dnsTimeoutMs ?? DEFAULT_DNS_TIMEOUT_MS;
+  const tries = Math.max(1, deps.dnsTries ?? DEFAULT_DNS_TRIES);
+  const { signal } = deps;
+  let lookups: ParentLookups | undefined;
+  const lookup = (): ParentLookups => {
+    if (lookups) return lookups;
+    if (!signal) return (lookups = sharedBoundedResolver());
+    const own = boundedResolver(timeoutMs, tries);
+    cancelOnAbort(own, signal);
+    return (lookups = own);
+  };
+  const beforeDeadline = <T>(run: () => Promise<T>): Promise<T> =>
+    signal?.aborted ? Promise.reject(dnsCancelledError()) : run();
+  const resolveNs = deps.resolveNs ?? ((h: string) => beforeDeadline(() => lookup().resolveNs(h)));
+  const resolve4 = deps.resolve4 ?? ((h: string) => beforeDeadline(() => lookup().resolve4(h)));
   const exchange =
     deps.exchange ??
-    ((server: string, packet: Uint8Array) => udpExchange(server, packet, timeoutMs));
-  const tries = Math.max(1, deps.dnsTries ?? DEFAULT_DNS_TRIES);
+    ((server: string, packet: Uint8Array) => udpExchange(server, packet, timeoutMs, signal));
   const nextId = deps.nextId ?? (() => randomInt(0, 0x10000));
 
   const { parent, nameServers: parentNs } = await parentZoneOf(name, resolveNs);

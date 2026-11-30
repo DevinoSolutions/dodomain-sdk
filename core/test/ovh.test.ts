@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { test } from "node:test";
+import { addressWriteCases } from "./address-write-cases.ts";
+
 import { inspect } from "node:util";
 
 import {
@@ -515,3 +517,21 @@ test("an OVH revoke failure is reported on its own and never turns a landed appl
   assert.equal(outcome.revokeFailure.stage, "revoke");
   assert.equal(outcome.revokeFailure.status, 500);
 });
+
+for (const scenario of addressWriteCases) {
+  test(`ovh address set: ${scenario.name}`, async () => {
+    const mock = mockOvh({
+      existing: scenario.existing.map((row, id) => ({
+        id: id + 1,
+        subDomain: row.name,
+        fieldType: row.type,
+        target: row.value,
+      })),
+    });
+    const outcome = await applyOvhRecords(applyInput(scenario.requested), mock.fetcher);
+    assert.equal(outcome.ok, !scenario.conflict);
+    if (!outcome.ok) assert.equal(outcome.error.stage, "conflict");
+    assert.equal(mock.events.filter((event) => event.startsWith("write:")).length, scenario.writes);
+    assert.equal(mock.events.at(-1), "revoke");
+  });
+}

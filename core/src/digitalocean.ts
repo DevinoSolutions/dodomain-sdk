@@ -11,6 +11,7 @@ import { apexOf } from "./apex.ts";
 import { emailPolicyKindOf } from "./email-records.ts";
 import {
   allowsCoexistingValues,
+  hasAddressRecordConflict,
   tierCanWrite,
   recordValueMatches,
   requiresPriority,
@@ -382,6 +383,13 @@ export async function applyDigitalOceanRecords(
         throw new DigitalOceanError("conflict");
       return { ...record, name, type, value };
     });
+    if (
+      hasAddressRecordConflict(
+        desired.map((body) => ({ name: body.name, type: body.type, value: body.data })),
+        existing,
+      )
+    )
+      throw new DigitalOceanError("conflict");
     // Validate the entire requested batch before any write, including names
     // absent from the snapshot. Identical requests are harmless duplicates.
     for (const [index, body] of desired.entries()) {

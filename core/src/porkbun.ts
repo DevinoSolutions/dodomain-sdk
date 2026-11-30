@@ -63,7 +63,10 @@ export const zPorkbunCallback = z.discriminatedUnion("status", [
   z.object({
     state: zPorkbunState,
     status: z.literal("error"),
-    error: z.string().regex(/^[a-z0-9_]{1,64}$/),
+    error: z
+      .string()
+      .regex(/^[a-z0-9_]{1,64}$/)
+      .transform((code) => (isPorkbunErrorCode(code) ? code : "unknown")),
   }),
 ]);
 
@@ -109,9 +112,11 @@ export function porkbunServiceName(appName: string | null | undefined): string |
  * DNS record convention: SRV content is "weight port target" with the priority
  * in `prio` (as for MX), CAA content is the presentation form `flags tag
  * "value"`. Every other type's content is the value itself.
- * TODO(scope): no real Porkbun apply of SRV, CAA or NS has been run yet (the
- * 2026-10-29 dev proof covered TXT + CNAME); prove both formats on the dev
- * site before advertising those types as one-click at Porkbun.
+ * Proven on the dev site 2026-10-29 (getbetterbuy.com, rehearsal #656): Porkbun
+ * applied SRV `10 5 5060 sip.example.net` and CAA `0 issue "letsencrypt.org"`
+ * exactly as sent and both verified; the NS delegation was applied and its
+ * referral served by Porkbun's nameservers (verification then waits on the
+ * delegated servers, which a placeholder target never answers).
  */
 export function porkbunContent(record: SessionRecord): string {
   if (record.type === "SRV") {

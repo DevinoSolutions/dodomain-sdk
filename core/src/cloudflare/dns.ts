@@ -5,21 +5,24 @@
 // the user approved is what authorizes the record write.
 
 import { CF_API_BASE } from "./config.ts";
-import { describeField, readField } from "./upstream-json.ts";
+import { readField } from "./upstream-json.ts";
+import { CloudflareUpstreamError } from "./errors.ts";
 import {
   caaAnswer,
+  CLOUDFLARE_CREATE_TTL,
   recordValueMatches,
   srvAnswer,
   type RecordType,
 } from "../record-capabilities.ts";
 
-export class CfDnsError extends Error {}
+export class CfDnsError extends CloudflareUpstreamError {}
 export class CfZoneNotFoundError extends CfDnsError {}
 
 interface CfEnvelope<T> {
   success: boolean;
   result: T;
   errors?: Array<{ code: number; message: string }>;
+  result_info?: { total_pages?: number };
 }
 
 interface ApiInput {
@@ -35,34 +38,32 @@ async function cfApi<T>(input: ApiInput): Promise<CfEnvelope<T>> {
   const doFetch = input.fetchImpl ?? fetch;
   const url = new URL(CF_API_BASE + input.path);
   for (const [k, v] of Object.entries(input.query ?? {})) url.searchParams.set(k, v);
-  const res = await doFetch(url.toString(), {
-    method: input.method,
-    headers: {
-      authorization: `Bearer ${input.token}`,
-      "content-type": "application/json",
-      accept: "application/json",
-    },
-    body: input.body === undefined ? undefined : JSON.stringify(input.body),
-  });
-  const text = await res.text();
+  let res: Response;
+  let text: string;
+  try {
+    res = await doFetch(url.toString(), {
+      method: input.method,
+      headers: {
+        authorization: `Bearer ${input.token}`,
+        "content-type": "application/json",
+        accept: "application/json",
+      },
+      body: input.body === undefined ? undefined : JSON.stringify(input.body),
+      redirect: "error",
+      signal: AbortSignal.timeout(10_000),
+    });
+    text = await res.text();
+  } catch {
+    throw new CfDnsError("Cloudflare DNS request failed");
+  }
   let json: unknown;
   try {
     json = JSON.parse(text);
   } catch {
-    throw new CfDnsError(
-      `Cloudflare API returned non-JSON (HTTP ${res.status}): ${text.slice(0, 200)}`,
-    );
+    throw new CfDnsError("Cloudflare DNS response was not valid JSON", res.status);
   }
   if (!res.ok || readField(json, "success") === false) {
-    const rawErrors = readField(json, "errors");
-    const msg =
-      (Array.isArray(rawErrors) ? rawErrors : [])
-        .map(
-          (e: unknown) =>
-            `${describeField(readField(e, "code"))}: ${describeField(readField(e, "message"))}`,
-        )
-        .join("; ") || `HTTP ${res.status}`;
-    throw new CfDnsError(`Cloudflare API error: ${msg}`);
+    throw new CfDnsError("Cloudflare DNS API request failed", res.status, json);
   }
   // Cloudflare's envelope is not validated field-by-field here: the shape of
   // `result` is per-endpoint and every caller below re-reads it defensively.
@@ -218,7 +219,9 @@ export async function createRecord(
       name: rec.name,
       // SRV/CAA travel as Cloudflare's structured `data`, never as `content`.
       ...(rec.data !== undefined ? { data: rec.data } : { content: rec.content }),
-      ttl: rec.ttl ?? 120,
+      // The approval panel shows this same value (record-capabilities.ts
+      // TIER_TTL_RULES): the tier-1 apply never passes a TTL of its own.
+      ttl: rec.ttl ?? CLOUDFLARE_CREATE_TTL,
       proxied: rec.proxied ?? false,
       // FIX(F-002 hop 3): forward priority when present — Cloudflare requires
       // it on MX records; the old code never sent it.
@@ -285,14 +288,21 @@ export async function listRecords(
   name: string,
   fetchImpl?: typeof fetch,
 ): Promise<ListedRecord[]> {
-  const env = await cfApi<ListedRecord[]>({
-    token,
-    method: "GET",
-    path: `/zones/${zoneId}/dns_records`,
-    query: { type, name },
-    fetchImpl,
-  });
-  return env.result ?? [];
+  const records: ListedRecord[] = [];
+  let page = 1;
+  do {
+    const env = await cfApi<ListedRecord[]>({
+      token,
+      method: "GET",
+      path: `/zones/${zoneId}/dns_records`,
+      query: { type, name, page: String(page), per_page: "100" },
+      fetchImpl,
+    });
+    records.push(...(env.result ?? []));
+    if (page >= (env.result_info?.total_pages ?? 1)) return records;
+    page++;
+  } while (page <= 1000);
+  throw new CfDnsError("Cloudflare DNS record listing exceeded the page limit");
 }
 
 /** Find an existing record id by type+name (used for idempotent cleanup). */

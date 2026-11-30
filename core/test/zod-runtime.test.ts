@@ -30,7 +30,7 @@ test("packages/core declares zod-runtime as a side effect, so the bundler keeps 
   );
 });
 
-test("every Next app switches zod's eval probe off first thing in the browser, from its instrumentation-client", () => {
+test("every Next app that ships zod to the browser switches its eval probe off first thing, from its instrumentation-client", () => {
   // Core's own schemas going through zod-runtime only helps if core reaches the
   // page before anything else builds a schema, and on most pages it does not:
   // zod decides `allowsEval` the first time ANY `z.object()` is constructed, by
@@ -43,10 +43,12 @@ test("every Next app switches zod's eval probe off first thing in the browser, f
   // module. The exact specifier matters: it must be the subpath core lists in
   // `sideEffects`, or the bundler may drop the config() call again.
   const repoRoot = join(PACKAGE_ROOT, "..", "..");
+  // apps/docs is not listed: since 2026-11-21 it ships NO zod to the browser
+  // (the test below), so there is no probe to switch off, and importing
+  // zod-runtime there would itself put all of zod back on every docs page.
   const clients = [
     "apps/web/src/instrumentation-client.ts",
     "apps/landing/src/instrumentation-client.ts",
-    "apps/docs/instrumentation-client.ts",
   ];
   for (const relative of clients) {
     const source = readFileSync(join(repoRoot, relative), "utf8");
@@ -66,6 +68,30 @@ test("every Next app switches zod's eval probe off first thing in the browser, f
     "./src/zod-runtime.ts",
     'packages/core must export "./zod-runtime" as the side-effect-listed file',
   );
+});
+
+test("the docs ship no zod to the browser, so they need no eval-probe switch, and the build gate holds that", () => {
+  // 2026-11-21: one client import of the docs env module (t3-env) and one of a
+  // constant from @dodomain/core/schemas shipped all of zod (93 KB compressed,
+  // ~240 ms of main-thread script on a throttled phone) to every docs page, and
+  // the docs Lighthouse performance floor failed on it. With no zod there, the
+  // enforcing CSP has no eval probe to report. Two halves keep it that way: no
+  // instrumentation-client re-importing zod via zod-runtime, and the post-build
+  // gate that fails on any zod chunk in apps/docs/.next/static.
+  const repoRoot = join(PACKAGE_ROOT, "..", "..");
+  let docsClient: string | null = null;
+  try {
+    docsClient = readFileSync(join(repoRoot, "apps/docs/instrumentation-client.ts"), "utf8");
+  } catch {
+    docsClient = null;
+  }
+  assert.ok(
+    docsClient === null || !docsClient.includes("zod-runtime"),
+    "apps/docs/instrumentation-client.ts must not import @dodomain/core/zod-runtime: that import alone ships zod to every docs page",
+  );
+  const gate = readFileSync(join(repoRoot, "scripts/check-client-bundle-bans.sh"), "utf8");
+  assert.match(gate, /DOCS_STATIC_DIR="apps\/docs\/\.next\/static"/);
+  assert.match(gate, /\\\$ZodType/, "the gate greps the docs chunks for zod's $ZodType marker");
 });
 
 test("importing zod through zod-runtime leaves Node untouched — jitless is browser-only", () => {

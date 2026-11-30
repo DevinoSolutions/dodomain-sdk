@@ -27,6 +27,7 @@ import { apexOf } from "./apex.ts";
 import { emailPolicyKindOf } from "./email-records.ts";
 import {
   allowsCoexistingValues,
+  hasAddressRecordConflict,
   recordValueMatches,
   requiresPriority,
   tierCanWrite,
@@ -575,6 +576,17 @@ export async function applyDynadotRecords(
     });
 
     const nameOf = (body: DynadotRecordBody) => (body.list === "main" ? "@" : body.row.sub_host);
+    if (
+      hasAddressRecordConflict(
+        bodies.map((body) => ({
+          name: nameOf(body),
+          type: body.row.record_type,
+          value: body.row.record_value1,
+        })),
+        existing,
+      )
+    )
+      throw new DynadotError("conflict");
     // Validate the entire requested batch before the write, including names
     // absent from the snapshot. Identical requests are harmless duplicates.
     for (const [index, body] of bodies.entries()) {

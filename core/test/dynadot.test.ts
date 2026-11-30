@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { test } from "node:test";
+import { addressWriteCases } from "./address-write-cases.ts";
+
 import {
   applyDynadotRecords,
   buildDynadotAuthorizeUrl,
@@ -529,3 +531,29 @@ test("an SSE reply is read only until our response arrives, even when the stream
   // initialize + two tool calls, each released once its reply arrived.
   assert.equal(cancelled, 3);
 });
+
+for (const scenario of addressWriteCases) {
+  test(`dynadot address set: ${scenario.name}`, async () => {
+    const mock = mockDynadot({
+      readResult: textResult({
+        dns_main_list: [],
+        dns_sub_list: scenario.existing.map((row) => ({
+          sub_host: row.name,
+          record_type: row.type,
+          record_value1: row.value,
+        })),
+        ttl: 3600,
+      }),
+    });
+    const outcome = await applyDynadotRecords(
+      { ...baseInput, records: scenario.requested },
+      mock.fetcher,
+    );
+    assert.equal(outcome.ok, !scenario.conflict);
+    if (!outcome.ok) assert.equal(outcome.error.stage, "conflict");
+    assert.equal(
+      mock.tools.filter((call) => call.name === "set_domain_records").length,
+      scenario.writes,
+    );
+  });
+}

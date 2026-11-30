@@ -19,6 +19,7 @@ import {
   watchedTemplateCell,
   zProviderWatchSnapshot,
   type ProviderWatchProvider,
+  type TemplateVerdict,
 } from "../src/provider-watch.ts";
 
 const SERVICE_IDS = ["a", "b", "c"];
@@ -139,6 +140,29 @@ test("a regressed template counts as manual, not as served", () => {
   assert.equal(v.kind, "manual");
 });
 
+// Codex review of T-19821 (M1): this used to assert one_click_all, i.e. that a
+// carried cell reads as tonight's one-click. A stale row keeps its last verdict
+// on the row, but the provider verdict counts it apart and dates it.
+test("a stale served cell (a probe miss kept last night's answer) keeps its row verdict but is not counted as tonight's one-click", () => {
+  const stale = { ...SERVED, stale: true, missedSince: "2026-11-19", miss: "HTTP 503" } as const;
+  const v = providerVerdict(
+    provider({ a: stale, b: SERVED, c: SERVED }),
+    SERVICE_IDS,
+    PROVEN(["a", "b", "c"]),
+  );
+  assert.equal(v.rows[0]?.verdict, "one_click");
+  assert.deepEqual(v.rows[0]?.freshness, { missedSince: "2026-11-19", miss: "HTTP 503" });
+  assert.equal(v.kind, "one_click_some");
+  assert.equal(v.oneClick, 2);
+  assert.equal(v.staleOneClick, 1);
+  assert.match(v.headline, /since 2026-11-19/);
+});
+
+// The committed snapshot is rewritten nightly and lands on main under
+// [skip ci], so these assert facts one bad night cannot change: a provider's
+// templates read the expected verdict wherever the watch had an answer, and a
+// cell the watch was blind to (unchecked) is skipped rather than failing every
+// PR (T-19821). A stale cell carries last night's state, so it is judged too.
 test("the committed snapshot: Cloudflare is one-click on all five, Domain Chief is served but unproven", () => {
   const snapshot = zProviderWatchSnapshot.parse(
     JSON.parse(
@@ -156,20 +180,24 @@ test("the committed snapshot: Cloudflare is one-click on all five, Domain Chief 
       ),
     ),
   );
-  const byName = (name: string) => {
+  const expectEvery = (name: string, verdict: TemplateVerdict) => {
     const found = snapshot.providers.find((p) => p.name === name);
     assert.ok(found, `${name} is watched`);
-    return providerVerdict(found, snapshot.ourTemplates.serviceIds);
+    const rows = providerVerdict(found, snapshot.ourTemplates.serviceIds).rows;
+    for (const row of rows) {
+      if (row.verdict === "unchecked") continue;
+      assert.equal(row.verdict, verdict, `${name} / ${row.serviceId}`);
+    }
   };
-  assert.equal(byName("Cloudflare").kind, "one_click_all");
+  expectEvery("Cloudflare", "one_click");
   // Glauca's fifth proof (apex-a-with-verification) landed 2026-10-23.
-  assert.equal(byName("Glauca").kind, "one_click_all");
-  assert.equal(byName("Domain Chief").kind, "served_unproven");
+  expectEvery("Glauca", "one_click");
+  expectEvery("Domain Chief", "served_unproven");
   // GoDaddy: custom-subdomain-cname (2026-11-04) and email-authentication
   // (2026-11-06) proven, and the three carrying an ownership TXT proven through
   // their -v2 siblings (served and applied 2026-11-12), so one-click on all five.
-  assert.equal(byName("GoDaddy").kind, "one_click_all");
-  assert.equal(byName("Host Europe").kind, "manual");
+  expectEvery("GoDaddy", "one_click");
+  expectEvery("Host Europe", "not_served");
 });
 
 test("every proven apply names a provider the watch measures", () => {

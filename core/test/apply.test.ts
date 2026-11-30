@@ -12,6 +12,86 @@ import type { SessionRecord } from "../src/records.ts";
 
 const CTX = { token: "tok-1", zoneId: "zone-1", domain: "customer.com" };
 
+for (const [type, other, value, foreign] of [
+  ["A", "AAAA", "192.0.2.1", "2001:db8::9"],
+  ["AAAA", "A", "2001:db8::1", "192.0.2.9"],
+  ["A", "A", "192.0.2.1", "192.0.2.9"],
+] as const) {
+  test(`Cloudflare refuses ${type} beside foreign ${other} before any batch write`, async () => {
+    const creates: CreateCall[] = [];
+    const updates: UpdateCall[] = [];
+    const lists: string[] = [];
+    const result = await applySessionRecords(
+      [
+        { type: "TXT", host: "@", value: "v=spf1 include:new.example ~all" },
+        { type, host: "www", value },
+      ],
+      CTX,
+      fakeDeps({
+        zone: new Map([
+          ["TXT:customer.com", [{ content: "v=spf1 include:old.example ~all" }]],
+          [`${other}:www.customer.com`, [{ content: foreign }]],
+        ]),
+        createCalls: creates,
+        updateCalls: updates,
+        listCalls: lists,
+      }),
+    );
+    assert.equal(result.allLive, false);
+    assert.equal(result.results[1]!.present, true, "existing Cloudflare CONFLICT outcome");
+    assert.equal(result.results[1]!.match, false);
+    assert.deepEqual(creates, []);
+    assert.deepEqual(updates, []);
+    assert.deepEqual(lists.sort(), ["A:www.customer.com", "AAAA:www.customer.com"].sort());
+  });
+}
+
+test("Cloudflare completes a requested dual-family address subset and ignores other names", async () => {
+  const creates: CreateCall[] = [];
+  const records: SessionRecord[] = [
+    { type: "A", host: "www", value: "192.0.2.1" },
+    { type: "A", host: "www", value: "192.0.2.2" },
+    { type: "AAAA", host: "www", value: "2001:db8::1" },
+  ];
+  const result = await applySessionRecords(
+    records,
+    CTX,
+    fakeDeps({
+      zone: new Map([
+        ["A:www.customer.com", [{ content: "192.0.2.1" }]],
+        ["AAAA:other.customer.com", [{ content: "2001:db8::9" }]],
+      ]),
+      live: new Set(["A:www.customer.com", "AAAA:www.customer.com"]),
+      createCalls: creates,
+    }),
+  );
+  assert.equal(result.allLive, true);
+  assert.deepEqual(
+    creates.map((r) => r.content),
+    ["192.0.2.2", "2001:db8::1"],
+  );
+});
+
+test("Cloudflare reports the foreign address even when the requested address is already present", async () => {
+  const creates: CreateCall[] = [];
+  const result = await applySessionRecords(
+    [{ type: "A", host: "www", value: "192.0.2.1" }],
+    CTX,
+    fakeDeps({
+      zone: new Map([
+        ["A:www.customer.com", [{ content: "192.0.2.1" }]],
+        ["AAAA:www.customer.com", [{ content: "2001:db8::9" }]],
+      ]),
+      live: new Set(["A:www.customer.com"]),
+      createCalls: creates,
+    }),
+  );
+  assert.equal(result.allLive, false);
+  assert.equal(result.results[0]!.match, false);
+  assert.equal(result.results[0]!.actual, "2001:db8::9");
+  assert.deepEqual(creates, []);
+});
+
 interface CreateCall {
   type: string;
   name: string;

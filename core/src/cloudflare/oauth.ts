@@ -12,7 +12,8 @@
 
 import { randomBytes, createHash } from "node:crypto";
 import { CF_AUTHORIZE_URL, CF_TOKEN_URL, CF_SCOPES, type CfConfig } from "./config.ts";
-import { describeField, readField } from "./upstream-json.ts";
+import { readField } from "./upstream-json.ts";
+import { CloudflareUpstreamError } from "./errors.ts";
 
 export interface Pkce {
   verifier: string;
@@ -56,7 +57,7 @@ export interface CfTokenResponse {
   scope?: string;
 }
 
-export class CfOAuthError extends Error {}
+export class CfOAuthError extends CloudflareUpstreamError {}
 
 export interface ExchangeInput {
   config: CfConfig;
@@ -77,36 +78,37 @@ export async function exchangeCode(input: ExchangeInput): Promise<CfTokenRespons
     redirect_uri: config.redirectUri,
     code_verifier: codeVerifier,
   });
-  const res = await doFetch(CF_TOKEN_URL, {
-    method: "POST",
-    headers: {
-      "content-type": "application/x-www-form-urlencoded",
-      authorization: `Basic ${basic}`,
-      accept: "application/json",
-    },
-    body: body.toString(),
-  });
-  const text = await res.text();
+  let res: Response;
+  let text: string;
+  try {
+    res = await doFetch(CF_TOKEN_URL, {
+      method: "POST",
+      headers: {
+        "content-type": "application/x-www-form-urlencoded",
+        authorization: `Basic ${basic}`,
+        accept: "application/json",
+      },
+      body: body.toString(),
+      redirect: "error",
+      signal: AbortSignal.timeout(10_000),
+    });
+    text = await res.text();
+  } catch {
+    throw new CfOAuthError("Cloudflare token request failed");
+  }
   let json: unknown;
   try {
     json = JSON.parse(text);
   } catch {
-    throw new CfOAuthError(
-      `token endpoint returned non-JSON (HTTP ${res.status}): ${text.slice(0, 200)}`,
-    );
+    throw new CfOAuthError("Cloudflare token response was not valid JSON", res.status);
   }
   const error = readField(json, "error");
   if (!res.ok || error) {
-    const errorText = describeField(error);
-    const detail = errorText === "" ? text.slice(0, 200) : errorText;
-    const description = describeField(readField(json, "error_description"));
-    throw new CfOAuthError(
-      `token exchange failed (HTTP ${res.status}): ${detail}${description === "" ? "" : ": " + description}`,
-    );
+    throw new CfOAuthError("Cloudflare token exchange failed", res.status, json);
   }
   const accessToken = readField(json, "access_token");
   if (typeof accessToken !== "string" || accessToken === "") {
-    throw new CfOAuthError("token response missing access_token");
+    throw new CfOAuthError("Cloudflare token response missing access_token", res.status);
   }
   // access_token is the only field the DNS write depends on and it was just
   // checked; the rest of the RFC 6749 envelope is informational.

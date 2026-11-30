@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { addressWriteCases } from "./address-write-cases.ts";
 
 import {
   applySpaceshipRecords,
@@ -421,3 +422,23 @@ test("a transport exception that quotes the key becomes a fixed-stage error with
   assert.equal(outcome.error.stage, "ownership");
   assert.equal(String(outcome.error.stack).includes(MOCK_KEY), false);
 });
+
+for (const scenario of addressWriteCases) {
+  test(`spaceship address set: ${scenario.name}`, async () => {
+    const plan = () =>
+      planSpaceshipWrite(
+        "app.customer.com",
+        scenario.requested,
+        "customer.com",
+        scenario.existing.map((row) => ({ name: row.name, type: row.type, answer: row.value })),
+      );
+    if (scenario.conflict) {
+      assert.throws(
+        plan,
+        (error: unknown) => error instanceof SpaceshipError && error.stage === "conflict",
+      );
+    } else {
+      assert.equal(plan().length, scenario.writes);
+    }
+  });
+}

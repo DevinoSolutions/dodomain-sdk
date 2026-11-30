@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { test } from "node:test";
+import { addressWriteCases } from "./address-write-cases.ts";
+
 import {
   applyDigitalOceanRecords,
   buildDigitalOceanAuthorizeUrl,
@@ -584,3 +586,27 @@ test("expiry and transport exceptions stop writes and do not prevent revocation"
   assert.equal(JSON.stringify(outcome).includes(mockCredential), false);
   assert.equal(mock.calls.at(-1), "revoke");
 });
+
+for (const scenario of addressWriteCases) {
+  test(`digitalocean address set: ${scenario.name}`, async () => {
+    const mock = mockDigitalOcean({
+      existing: scenario.existing.map((row, id) => ({
+        id: id + 1,
+        name: row.name,
+        type: row.type,
+        data: row.value,
+      })),
+    });
+    const outcome = await applyDigitalOceanRecords(
+      { ...input, records: scenario.requested },
+      mock.fetcher,
+    );
+    assert.equal(outcome.ok, !scenario.conflict);
+    if (!outcome.ok) {
+      assert.ok(outcome.error instanceof DigitalOceanError);
+      assert.equal(outcome.error.stage, "conflict");
+    }
+    assert.equal(mock.writes.length, scenario.writes);
+    assert.equal(mock.calls.at(-1), "revoke");
+  });
+}

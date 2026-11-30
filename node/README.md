@@ -31,7 +31,7 @@ import { DoDomain } from "@dodomain/node";
 const dodomain = new DoDomain({ secretKey: process.env.DODOMAIN_SECRET_KEY! });
 
 const session = await dodomain.sessions.create({
-  domain: "customer.com",
+  domain: "YOUR-DOMAIN.example", // your customer's domain
   records: [
     { type: "CNAME", host: "app", value: "cname.sendly.io" },
     // Ownership TXT: keep this name and the dodomain-verify= prefix so GoDaddy and the
@@ -174,7 +174,7 @@ session.records; // the composed fqdns DoDomain verifies, not the raw echo
 
 ```ts
 // Which provider, which zone, which connect flow — without creating a session.
-const check = await dodomain.domains.check({ domain: "app.customer.com" });
+const check = await dodomain.domains.check({ domain: "app.YOUR-DOMAIN.example" });
 check.tier; // 1 = Cloudflare one-click · 2 = Domain Connect · 3 = manual
 check.oneClickAvailable; // false on tier 2 when the provider serves none of our templates (e.g. IONOS); true for Porkbun at tier 3
 check.guide.steps; // what to tell the user if it comes to manual records

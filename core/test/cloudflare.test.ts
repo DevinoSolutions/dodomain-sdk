@@ -16,6 +16,7 @@ import {
   createRecord,
   deleteRecord,
   findRecordId,
+  listRecords,
   verifyRecordViaApi,
   CfDnsError,
   CfZoneNotFoundError,
@@ -27,6 +28,29 @@ const CFG: CfConfig = {
   clientSecret: "secret-xyz",
   redirectUri: "http://localhost:8787/oauth/cf/callback",
 };
+
+test("Cloudflare address listing reads every page so a late foreign member cannot hide", async () => {
+  const { impl, calls } = fakeFetch((url) => {
+    const page = new URL(url).searchParams.get("page");
+    return {
+      json: {
+        success: true,
+        result: [{ id: page, content: page === "1" ? "2001:db8::1" : "2001:db8::9" }],
+        result_info: { total_pages: 2 },
+      },
+    };
+  });
+  const records = await listRecords("fake-token", "zone", "AAAA", "www.example.com", impl);
+  assert.deepEqual(
+    records.map((r) => r.content),
+    ["2001:db8::1", "2001:db8::9"],
+  );
+  assert.equal(calls.length, 2);
+  for (const call of calls) {
+    assert.equal(new URL(call.url).searchParams.get("type"), "AAAA");
+    assert.equal(new URL(call.url).searchParams.get("name"), "www.example.com");
+  }
+});
 
 // The exact request shape the Cloudflare connector builds (see cfApi in
 // src/cloudflare/dns.ts and exchangeCode in oauth.ts): always a plain string
@@ -139,7 +163,10 @@ test("exchangeCode: throws on error response", async () => {
   }));
   await assert.rejects(
     () => exchangeCode({ config: CFG, code: "x", codeVerifier: "y", fetchImpl: impl }),
-    (e) => e instanceof CfOAuthError && /invalid_grant/.test(e.message),
+    (e) =>
+      e instanceof CfOAuthError &&
+      e.status === 400 &&
+      e.message === "Cloudflare token exchange failed",
   );
 });
 
@@ -260,7 +287,11 @@ test("createRecord: throws on success:false envelope", async () => {
   }));
   await assert.rejects(
     () => createRecord("tok", "zone", { type: "CNAME", name: "x.devino.ca", content: "y" }, impl),
-    (e) => e instanceof CfDnsError && /81053/.test(e.message),
+    (e) =>
+      e instanceof CfDnsError &&
+      e.errorCodes[0] === 81053 &&
+      e.status === 200 &&
+      !e.message.includes("record already exists"),
   );
 });
 

@@ -85,6 +85,43 @@ export function sharedBoundedResolver(): Resolver {
   return shared;
 }
 
+// ——— a caller's whole-operation deadline ———
+//
+// The bounds above cap ONE query; a verification runs many of them one after
+// another (the zone walk, the parent delegation, the NS→A pin, the record
+// lookups), so a caller that must answer within a fixed budget (the Netlify
+// callback, lib/netlify-flow.ts, below Cloudflare's 100 s edge timeout) passes
+// an AbortSignal instead. When it aborts, every query still in flight on a
+// resolver the CALL BUILT for itself is CANCELLED (node:dns `Resolver#cancel`,
+// which rejects those promises with ECANCELLED) and every later query fails at
+// once with the same code. A resolver the caller injected is never cancelled:
+// cancel() ends every query on its channel, and an injected one (above all
+// sharedBoundedResolver()) may carry other requests' queries; its in-flight
+// query runs to its own per-query bound instead. Nothing is raced or abandoned:
+// each promise settles, and the classifiers read ECANCELLED like any other
+// failed check (indeterminate, never an answer).
+
+/** node:dns' own code for a cancelled query. */
+export const DNS_CANCELLED = "ECANCELLED";
+
+/** The rejection for a query asked after the caller's deadline passed. */
+export function dnsCancelledError(): Error {
+  return Object.assign(new Error("DNS query not sent: the caller's deadline has passed"), {
+    code: DNS_CANCELLED,
+  });
+}
+
+/** Cancels whatever `resolver` has in flight once `signal` aborts (at once when
+ * it already has). Only for a resolver the caller built for this one operation:
+ * never the shared resolver, never an injected one (see above). */
+export function cancelOnAbort(resolver: object, signal: AbortSignal): void {
+  const cancel = (resolver as { cancel?: unknown }).cancel;
+  if (typeof cancel !== "function") return;
+  const run = () => (cancel as () => void).call(resolver);
+  if (signal.aborted) run();
+  else signal.addEventListener("abort", run, { once: true });
+}
+
 /**
  * ONE raw DNS exchange over UDP: send `packet` to `server`:53, resolve with the
  * first datagram that server sends back, reject with code `ETIMEOUT` after
@@ -107,7 +144,10 @@ export function udpExchange(
   server: string,
   packet: Uint8Array,
   timeoutMs: number = DEFAULT_DNS_TIMEOUT_MS,
+  signal?: AbortSignal,
 ): Promise<Uint8Array> {
+  // Past the caller's deadline: no socket is opened at all.
+  if (signal?.aborted) return Promise.reject(dnsCancelledError());
   return new Promise((resolve, reject) => {
     const socket = createSocket(isIPv6(server) ? "udp6" : "udp4");
     let settled = false;
@@ -115,9 +155,23 @@ export function udpExchange(
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
       socket.close();
       fn();
     };
+    // The caller's deadline ends this exchange like a timeout would, ECANCELLED.
+    const onAbort = (): void =>
+      finish(() =>
+        reject(
+          Object.assign(
+            new Error(`DNS query to ${server} cancelled: the caller's deadline passed`),
+            {
+              code: DNS_CANCELLED,
+            },
+          ),
+        ),
+      );
+    signal?.addEventListener("abort", onAbort, { once: true });
     const timer = setTimeout(
       () =>
         finish(() =>

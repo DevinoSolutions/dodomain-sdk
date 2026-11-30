@@ -21,6 +21,7 @@ import { domainToASCII } from "node:url";
 import { emailPolicyKindOf } from "./email-records.ts";
 import {
   allowsCoexistingValues,
+  hasAddressRecordConflict,
   isOvhWritable,
   recordValueMatches,
   requiresPriority,
@@ -518,6 +519,13 @@ export async function applyOvhRecords(
         });
       }
     }
+    if (
+      hasAddressRecordConflict(
+        desired.map((body) => ({ name: body.subDomain, type: body.fieldType, value: body.target })),
+        existing.map((row) => ({ name: row.subDomain, type: row.type, value: row.value })),
+      )
+    )
+      throw new OvhError("conflict");
     // The whole requested batch is validated before any write, including names
     // absent from the snapshot. Identical requests are harmless duplicates.
     for (const [index, body] of desired.entries()) {

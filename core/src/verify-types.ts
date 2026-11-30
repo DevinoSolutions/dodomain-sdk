@@ -6,6 +6,16 @@
 
 import type { RecordType } from "./record-capabilities.ts";
 
+/** One outcome vocabulary for the engine, REST schema and generated OpenAPI. */
+export const VERIFICATION_OUTCOMES = [
+  "verified",
+  "propagating",
+  "absent",
+  "indeterminate",
+  "domain_not_found",
+  "address_conflict",
+] as const;
+
 /** A single expected DNS record for post-apply verification. */
 export interface ExpectedRecord {
   type: RecordType;
@@ -47,8 +57,11 @@ export interface VerificationResult {
    *     public resolver BOTH answered NXDOMAIN/NODATA (unregistered, misspelled, or no
    *     nameservers set). Terminal until the user fixes the domain: retrying can't help,
    *     which is exactly what made it a bug to bucket this with "indeterminate".
+   *   - "address_conflict": an expected address matches, but an unrequested
+   *     A/AAAA member also serves that name. Blocks connect-time verification;
+   *     established-connection monitoring records a warning without downgrading.
    */
-  outcome: "verified" | "propagating" | "absent" | "indeterminate" | "domain_not_found";
+  outcome: (typeof VERIFICATION_OUTCOMES)[number];
   /**
    * The DNS error code behind an unconfirmed authoritative check: the record query's own
    * code or "NS_RESOLUTION_FAILED" when outcome is "indeterminate", and the apex NS query's

@@ -8,8 +8,10 @@
 import { NODATA, NOTFOUND } from "node:dns";
 import {
   boundedResolver,
+  cancelOnAbort,
   DEFAULT_DNS_TIMEOUT_MS,
   DEFAULT_DNS_TRIES,
+  dnsCancelledError,
   type DnsTtlResolver,
 } from "./dns-defaults.ts";
 import {
@@ -19,6 +21,8 @@ import {
 } from "./email-records.ts";
 import {
   caaAnswer,
+  hasAddressRecordConflict,
+  isAddressRecordType,
   recordAnswerMatches,
   srvAnswer,
   type LookupRecordType,
@@ -100,6 +104,58 @@ const CAA_VALUE_TAGS = [
 // returned directly — same as the authoritative resolver below.
 function makeBoundedResolver(timeoutMs: number, tries: number): DnsResolver {
   return boundedResolver(timeoutMs, tries);
+}
+
+// Resolvers already bound to a signal, so a resolver handed down a call chain
+// (verifyRecords -> resolveZoneAuthority) gets one listener, not one per hop.
+const deadlineBound = new WeakSet<DnsResolver>();
+
+/**
+ * `resolver` bound to the caller's whole-operation deadline (VerifyDeps.signal,
+ * dns-defaults.ts "a caller's whole-operation deadline"): every query asked after
+ * the signal aborts fails at once with ECANCELLED, which lookupRecordAnswers and
+ * the NS paths classify as a failed check. Without a signal the resolver is
+ * returned unchanged.
+ *
+ * In-flight queries are cancelled (Resolver#cancel) ONLY on a resolver this call
+ * built itself (`owned`). `cancel()` ends every query on that channel, so on an
+ * INJECTED resolver it could reach other callers' queries (passed
+ * sharedBoundedResolver(), it would cancel every concurrent request's lookups):
+ * an injected resolver's in-flight query instead runs to its own per-query bound
+ * (the injector's, or dns-defaults.ts's ~15 s), and nothing after the deadline is
+ * sent on it.
+ */
+function withDeadline(
+  resolver: DnsResolver,
+  signal: AbortSignal | undefined,
+  owned: boolean,
+): DnsResolver {
+  if (!signal || deadlineBound.has(resolver)) return resolver;
+  if (owned) cancelOnAbort(resolver, signal);
+  const ask = <T>(run: () => Promise<T>): Promise<T> =>
+    signal.aborted ? Promise.reject(dnsCancelledError()) : run();
+  // Delegated explicitly rather than spread: a node:dns Resolver's methods live
+  // on its prototype and would not survive `...`.
+  const bound: DnsResolver = {
+    resolveNs: (host) => ask(() => resolver.resolveNs(host)),
+    resolve4: (host) => ask(() => resolver.resolve4(host)),
+    resolve6: (host) => ask(() => resolver.resolve6(host)),
+    resolveCname: (host) => ask(() => resolver.resolveCname(host)),
+    resolveMx: (host) => ask(() => resolver.resolveMx(host)),
+    resolveTxt: (host) => ask(() => resolver.resolveTxt(host)),
+    resolveCaa: (host) => ask(() => resolver.resolveCaa(host)),
+    ...(resolver.resolveSrv
+      ? { resolveSrv: (host: string) => ask(() => resolver.resolveSrv!(host)) }
+      : {}),
+    ...(resolver.resolveWithTtl
+      ? {
+          resolveWithTtl: (host: string, type: Parameters<DnsTtlResolver["resolveWithTtl"]>[1]) =>
+            ask(() => resolver.resolveWithTtl!(host, type)),
+        }
+      : {}),
+  };
+  deadlineBound.add(bound);
+  return bound;
 }
 
 /**
@@ -192,6 +248,20 @@ export interface VerifyDeps {
   dnsTimeoutMs?: number;
   /** DNS retry count before giving up on a nameserver (both default resolvers). Default 2. */
   dnsTries?: number;
+  /**
+   * The caller's whole-operation deadline. `dnsTimeoutMs`/`dnsTries` bound ONE
+   * query, and a run asks many one after another, so a caller that must answer
+   * by a fixed time (the Netlify callback, below the edge's timeout) passes a
+   * signal: when it aborts, every query in flight is cancelled and every later
+   * one fails at once, all as ECANCELLED, so the run ends promptly with those
+   * checks `indeterminate`, never an answer. Applies to the public and the
+   * authoritative resolvers and the default parent lookup. Only resolvers this
+   * call builds are cancelled: an INJECTED resolver is never (it may be shared,
+   * and Resolver#cancel would end other callers' queries), so its in-flight query
+   * runs to its own per-query bound and nothing after the deadline is sent on it.
+   * An injected `parentNs` is the injector's to bound.
+   */
+  signal?: AbortSignal;
   /**
    * The zone's NS as its parent delegates them (zone-walk.ts zoneNameServers).
    * Default: the real parent lookup when `resolver` is NOT injected; none when
@@ -407,10 +477,18 @@ export async function resolveZoneAuthority(
 ): Promise<ZoneAuthority> {
   const timeoutMs = deps.dnsTimeoutMs ?? DEFAULT_DNS_TIMEOUT_MS;
   const tries = deps.dnsTries ?? DEFAULT_DNS_TRIES;
-  const publicResolver = deps.resolver ?? makeBoundedResolver(timeoutMs, tries);
+  const publicResolver = withDeadline(
+    deps.resolver ?? makeBoundedResolver(timeoutMs, tries),
+    deps.signal,
+    deps.resolver === undefined,
+  );
   const parentNs =
     deps.parentNs ??
-    defaultParentNs(deps.resolver !== undefined, { dnsTimeoutMs: timeoutMs, dnsTries: tries });
+    defaultParentNs(deps.resolver !== undefined, {
+      dnsTimeoutMs: timeoutMs,
+      dnsTries: tries,
+      signal: deps.signal,
+    });
   const buildAuthoritative =
     deps.authoritativeResolverFor ??
     ((zone, r) =>
@@ -419,13 +497,34 @@ export async function resolveZoneAuthority(
         ...(deps.onNsTrace ? { onNsTrace: deps.onNsTrace } : {}),
       }));
   const zone = deps.zone ?? (await owningZoneOf(fqdn, publicResolver));
-  const authoritative = await buildAuthoritative(zone, publicResolver);
+  const built = await buildAuthoritative(zone, publicResolver);
+  // The zone-pinned resolver answers to the same deadline; only one core built
+  // itself (no injected builder) is ever cancelled.
+  const authoritative: AuthoritativeResolution =
+    built.kind === "resolver"
+      ? {
+          kind: "resolver",
+          resolver: withDeadline(
+            built.resolver,
+            deps.signal,
+            deps.authoritativeResolverFor === undefined,
+          ),
+        }
+      : built;
   return { zone, publicResolver, authoritative };
 }
 
 export async function verifyRecord(
   rec: ExpectedRecord,
   deps: VerifyDeps = {},
+): Promise<VerificationResult> {
+  return verifyRecordInBatch(rec, [rec], deps);
+}
+
+async function verifyRecordInBatch(
+  rec: ExpectedRecord,
+  requested: readonly ExpectedRecord[],
+  deps: VerifyDeps,
 ): Promise<VerificationResult> {
   const {
     zone,
@@ -457,20 +556,57 @@ export async function verifyRecord(
   // An SPF record a provider published through its SPFM indirection counts on
   // each side only when that side's own resolver also serves the included
   // record (matchesThroughSpfm above).
-  const onAuth =
+  let onAuth =
     matches(authoritativeFound, rec) ||
     (auth.kind === "resolver" &&
       (await matchesThroughSpfm(authoritativeFound, rec, zone, auth.resolver)));
-  const onPublic =
+  let onPublic =
     matches(publicFound, rec) || (await matchesThroughSpfm(publicFound, rec, zone, resolver));
 
-  const publicError = publicOutcome.kind === "error" ? publicOutcome.code : undefined;
+  let publicError = publicOutcome.kind === "error" ? publicOutcome.code : undefined;
+  let addressConflict = false;
+  let addressCheckError: string | undefined;
+  if (isAddressRecordType(rec.type) && onAuth && auth.kind === "resolver") {
+    const otherType = rec.type === "A" ? "AAAA" : "A";
+    const [otherAuth, otherPublic] = await Promise.all([
+      lookupRecordAnswers(auth.resolver, rec.fqdn, otherType),
+      lookupRecordAnswers(resolver, rec.fqdn, otherType),
+    ]);
+    const name = rec.fqdn.replace(/\.$/, "").toLowerCase();
+    const wanted = requested.map((r) => ({
+      name: r.fqdn.replace(/\.$/, "").toLowerCase(),
+      type: r.type,
+      value: r.expect,
+    }));
+    const conflicts = (same: string[], other: LookupOutcome) =>
+      hasAddressRecordConflict(wanted, [
+        ...same.map((value) => ({ name, type: rec.type, value })),
+        ...(other.kind === "records" ? other.records : []).map((value) => ({
+          name,
+          type: otherType,
+          value,
+        })),
+      ]);
+    addressConflict = conflicts(authoritativeFound, otherAuth);
+    addressCheckError = otherAuth.kind === "error" ? otherAuth.code : undefined;
+    onAuth = !addressConflict && addressCheckError === undefined;
+    onPublic = onPublic && otherPublic.kind !== "error" && !conflicts(publicFound, otherPublic);
+    if (otherPublic.kind === "error") publicError = otherPublic.code;
+  }
 
   let outcome: VerificationResult["outcome"];
   let note: string;
   let authoritativeError: string | undefined;
 
-  if (onAuth && onPublic) {
+  if (addressConflict) {
+    outcome = "address_conflict";
+    note =
+      "An unrequested A or AAAA address is published at this name. Remove the conflicting address or include it in the requested record set";
+  } else if (addressCheckError !== undefined) {
+    outcome = "indeterminate";
+    authoritativeError = addressCheckError;
+    note = "Could not check the other address family for conflicting A or AAAA records. Retry";
+  } else if (onAuth && onPublic) {
     outcome = "verified";
     note = "verified on authoritative and public DNS";
   } else if (onAuth && !onPublic) {
@@ -529,13 +665,15 @@ export async function verifyRecord(
  * change fixes. Every record therefore still gets its own honest walk; the
  * shared part of it is answered from cache and costs no DNS.
  *
- * Each result is byte-identical to calling `verifyRecord` on the record alone.
+ * Address conflicts are checked against the complete requested batch, so an
+ * explicitly requested dual-family set is allowed.
  */
 export async function verifyRecords(
   recs: ExpectedRecord[],
   deps: VerifyDeps = {},
 ): Promise<VerificationResult[]> {
-  if (deps.zone !== undefined) return Promise.all(recs.map((r) => verifyRecord(r, deps)));
+  if (deps.zone !== undefined)
+    return Promise.all(recs.map((r) => verifyRecordInBatch(r, recs, deps)));
 
   const timeoutMs = deps.dnsTimeoutMs ?? DEFAULT_DNS_TIMEOUT_MS;
   const tries = deps.dnsTries ?? DEFAULT_DNS_TRIES;
@@ -545,7 +683,11 @@ export async function verifyRecords(
   // records pay one parent lookup for their shared zone.
   const realParentNs =
     deps.parentNs ??
-    defaultParentNs(deps.resolver !== undefined, { dnsTimeoutMs: timeoutMs, dnsTries: tries });
+    defaultParentNs(deps.resolver !== undefined, {
+      dnsTimeoutMs: timeoutMs,
+      dnsTries: tries,
+      signal: deps.signal,
+    });
   const parentCache = new Map<string, Promise<string[]>>();
   const parentNs = realParentNs
     ? (zone: string): Promise<string[]> => {
@@ -557,7 +699,11 @@ export async function verifyRecords(
         return pending;
       }
     : undefined;
-  const resolver = deps.resolver ?? makeBoundedResolver(timeoutMs, tries);
+  const resolver = withDeadline(
+    deps.resolver ?? makeBoundedResolver(timeoutMs, tries),
+    deps.signal,
+    deps.resolver === undefined,
+  );
 
   // The promise is cached synchronously, so concurrent walks asking for the
   // same name share one in-flight query instead of racing two. Delegated
@@ -585,7 +731,12 @@ export async function verifyRecords(
   const zones = await Promise.all(recs.map((rec) => owningZoneOf(rec.fqdn, walkResolver)));
   return Promise.all(
     recs.map((rec, i) =>
-      verifyRecord(rec, { ...deps, resolver, zone: zones[i]!, ...(parentNs ? { parentNs } : {}) }),
+      verifyRecordInBatch(rec, recs, {
+        ...deps,
+        resolver,
+        zone: zones[i]!,
+        ...(parentNs ? { parentNs } : {}),
+      }),
     ),
   );
 }

@@ -22,8 +22,11 @@ const zIsoDate = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
  *                 keeps that ledger separately);
  *   not_served  — 404 (or another non-200) with a passing control probe;
  *   regressed   — a pair the watch knows as supported no longer answers 200;
- *   unchecked   — the provider's control probe failed, so the watch was blind
+ *   unchecked   — no answer: the provider's control probe failed (the watch was
+ *                 blind there), or the template probe itself got no answer
  *                 there tonight; says nothing about support either way.
+ * A probe MISS (no definite answer) keeps the previous night's state with
+ * `stale: true` instead of turning it unchecked, for a bounded number of nights.
  */
 export const zProviderWatchTemplateState = z.enum([
   "served",
@@ -32,7 +35,7 @@ export const zProviderWatchTemplateState = z.enum([
   "unchecked",
 ]);
 
-export const zProviderWatchTemplate = z.object({
+const zProviderWatchTemplateShape = z.object({
   state: zProviderWatchTemplateState,
   /** The HTTP status the template probe returned; null when the probe did not run or did not complete. */
   status: z.union([z.number().int(), z.string()]).nullable(),
@@ -42,7 +45,29 @@ export const zProviderWatchTemplate = z.object({
   servedVersion: z.number().int().nullable(),
   /** true = servedVersion differs from the registry master's (Templates#1570 shape); null when not served or unreadable. */
   versionDrift: z.boolean().nullable(),
+  /** true = tonight's probe got no definite answer (network error, timeout, 429,
+   * 5xx), so this cell is the last definite result, carried forward
+   * (scripts/ci/dc-provider-watch-verdict.mjs carryForwardCell). Absent on a
+   * cell measured tonight. */
+  stale: z.literal(true).optional(),
+  /** On a stale or unchecked cell: the first night of the current run of missed
+   * probes. An unchecked cell keeps it across nights (T-20372), so a long
+   * silence is dated and escalates (scripts/ci/dc-provider-watch-verdict.mjs
+   * longUnansweredPairs). Absent on unchecked cells written before 2026-11-21. */
+  missedSince: zIsoDate.optional(),
+  /** On a stale or unchecked cell: what tonight's probe got instead of an
+   * answer ("control HTTP 503" when the control probe missed, "HTTP 503" when
+   * the template probe did). */
+  miss: z.string().min(1).optional(),
 });
+
+/** A stale cell always says since when it is stale: every surface dates a
+ * historical result with `missedSince` (cellFreshness below), so the reader
+ * refuses a stale cell without one rather than render it undated. */
+export const zProviderWatchTemplate = zProviderWatchTemplateShape.refine(
+  (cell) => cell.stale !== true || typeof cell.missedSince === "string",
+  { message: "a stale cell must carry missedSince" },
+);
 
 export const zProviderWatchProvider = z.object({
   name: z.string().min(1),
@@ -70,8 +95,19 @@ export const zProviderWatchSnapshot = z.object({
     /** Where the reference versions came from: the registry master, or our submitted copy when GitHub was unreachable. */
     source: z.enum(["registry", "local"]),
     versions: z.record(z.string(), z.number().int()),
+    /** The serviceIds whose version came from our submitted copy because their
+     * registry fetch failed (T-19821 Codex r5): every other version in
+     * `versions` is the registry master's. Absent when none fell back, and in
+     * snapshots written before 2026-11-20, where `source` is all there is. */
+    localFallback: z.array(z.string().min(1)).optional(),
   }),
   providers: z.array(zProviderWatchProvider),
+  /** "provider serviceId" pairs newly served whose support-detected alert has
+   * NOT been delivered yet (scripts/ci/dc-provider-watch-verdict.mjs
+   * pendingAlertPairs). The workflow removes the key only after its issue step
+   * succeeded, so an undelivered alert fires again the next night. Absent when
+   * nothing is pending. */
+  pendingAlerts: z.array(z.string().min(1)).optional(),
 });
 
 export type ProviderWatchSnapshot = z.infer<typeof zProviderWatchSnapshot>;
@@ -189,12 +225,133 @@ export const PROVEN_APPLIES: ReadonlyArray<{
   },
 ];
 
+/* --- Freshness of a cell (T-19821, Codex review M1 + M2) ----------------------
+   ONE home for how a CARRIED cell is presented. A probe that got no answer keeps
+   the last definite cell, marked `stale` with the night the misses began
+   (scripts/ci/dc-provider-watch-verdict.mjs carryForwardCell). That cell is a
+   historical result: no surface may show it as tonight's, give it the green
+   treatment, or say its served version "matches registry" (nothing was
+   compared tonight). The state matrix, the /domain-connect/<provider> pages,
+   their metadata and .md twins, the GoDaddy guides and the home strip all read
+   these helpers; scripts/check-provider-watch-freshness-bans.sh keeps the
+   version wording and the raw `versionDrift` read out of apps/. */
+
+export interface CellFreshness {
+  /** `YYYY-MM-DD`: the first night of the current run of missed probes. */
+  missedSince: string;
+  /** What the latest probe got instead of an answer, when recorded. */
+  miss: string | null;
+}
+
+/** Null for a cell measured on the snapshot's night; the historical facts otherwise. */
+export function cellFreshness(
+  template: ProviderWatchTemplate | null | undefined,
+): CellFreshness | null {
+  if (template?.stale !== true) return null;
+  // zProviderWatchTemplate refuses a stale cell without missedSince.
+  if (template.missedSince === undefined) throw new Error("a stale cell must carry missedSince");
+  return { missedSince: template.missedSince, miss: template.miss ?? null };
+}
+
+/** The ONE wording of a historical cell's date. */
+export function staleCellNote(freshness: CellFreshness): string {
+  return `last answered before ${freshness.missedSince}, no answer since then`;
+}
+
+/** The tone vocabulary of a status word (apps/landing StatusTone). */
+export type CellTone = "ok" | "neutral" | "bad";
+
+/** A measured tone for a cell that may be historical: green never shows on a stale cell. */
+export function freshnessTone(tone: CellTone, freshness: CellFreshness | null): CellTone {
+  return freshness !== null && tone === "ok" ? "neutral" : tone;
+}
+
+/** A status word for a cell that may be historical: a stale one is labelled so. */
+export function freshnessWord(word: string, freshness: CellFreshness | null): string {
+  return freshness === null ? word : `${word} (stale)`;
+}
+
+export interface ServedVersionNote {
+  text: string;
+  /** true = the served version is not the reference one; null = cannot be judged. */
+  drift: boolean | null;
+}
+
+/** What a served version was compared with: the registry master's copy of the
+ * template, or our own file (a DNS-provider sibling such as GoDaddy's `-v2`,
+ * which is onboarded directly and never in the registry, or any template on a
+ * night the registry master was unreachable). Each surface names it, so a
+ * version is never said to match the registry when the registry was not read
+ * (T-19821 Codex r4). */
+export type VersionReference = "registry" | "local";
+
+const REFERENCE_NAME: Record<VersionReference, string> = {
+  registry: "registry",
+  local: "our local template",
+};
+
+/** The reference a cell's version was checked against: `local` for a sibling
+ * DoDomain sends instead of the registry template, or when the snapshot's
+ * reference versions came from our local copy. */
+export function versionReference(
+  registry: { source: "registry" | "local"; localFallback?: readonly string[] },
+  serviceId: string,
+  sentServiceId: string = serviceId,
+): VersionReference {
+  if (sentServiceId !== serviceId) return "local";
+  // Per template (Codex r5): one failed registry fetch makes `source` "local",
+  // but the other templates' versions are still the registry master's.
+  if (registry.localFallback !== undefined) {
+    return registry.localFallback.includes(serviceId) ? "local" : "registry";
+  }
+  return registry.source;
+}
+
+/**
+ * What a SERVED cell says about its version. `referenceVersion` is the
+ * reference on the snapshot's night (snapshot.registry.versions; undefined for
+ * a DNS-provider sibling, whose reference is our own file and is not in the
+ * snapshot), and `reference` names it. A cell measured tonight keeps the
+ * writer's comparison. A stale cell is never said to match: its version is
+ * dated, and compared again here against the snapshot's reference, so a
+ * reference that moved while the cell was carried shows as drift.
+ */
+export function servedVersionNote(
+  template: ProviderWatchTemplate,
+  referenceVersion: number | undefined,
+  reference: VersionReference = "registry",
+): ServedVersionNote | null {
+  if (template.state !== "served") return null;
+  const name = REFERENCE_NAME[reference];
+  const version = template.servedVersion;
+  const freshness = cellFreshness(template);
+  const against = (now: string) =>
+    referenceVersion === undefined ? `differs from ${name}` : `${name}${now} v${referenceVersion}`;
+  if (freshness === null) {
+    if (version === null) return { text: "version not reported", drift: null };
+    if (template.versionDrift === true) {
+      return { text: `DRIFT: serves v${version}, ${against("")}`, drift: true };
+    }
+    return { text: `v${version}, matches ${name}`, drift: false };
+  }
+  const when = `when last answered (before ${freshness.missedSince})`;
+  if (version === null) return { text: `version not reported ${when}`, drift: null };
+  const drift =
+    template.versionDrift === true ||
+    (referenceVersion !== undefined && version !== referenceVersion);
+  if (drift) {
+    return { text: `DRIFT: served v${version} ${when}, ${against(" now")}`, drift: true };
+  }
+  return { text: `v${version} ${when}, not rechecked`, drift: null };
+}
+
 /* --- Per-provider verdicts (T-5811) -------------------------------------------
    ONE home for "what does this provider's measured state mean for a DoDomain
    customer": the /domain-connect/<provider> pages read it, and every sentence
    it returns is built from the snapshot and PROVEN_APPLIES above, never from
    hand-written per-provider copy. A provider fact the data does not carry
-   cannot be produced here. */
+   cannot be produced here. A STALE cell (cellFreshness above) is never counted
+   as tonight's state: it is counted apart and said to be historical. */
 
 export type ProviderWatchProvider = z.infer<typeof zProviderWatchProvider>;
 
@@ -203,16 +360,22 @@ export type ProviderWatchProvider = z.infer<typeof zProviderWatchProvider>;
  *   served_unproven  served and offered by the flow, no proven apply: never called one-click;
  *   not_served       the provider answered the control probe and 404'd the template;
  *   regressed        was served, no longer answers 200;
- *   unchecked        the control probe failed, so no verdict. */
+ *   unchecked        no answer (control or template probe), so no verdict.
+ * On a row whose `freshness` is set, the verdict is the LAST definite answer,
+ * not tonight's. */
 export type TemplateVerdict =
   "one_click" | "served_unproven" | "not_served" | "regressed" | "unchecked";
 
 export interface TemplateVerdictRow {
   serviceId: string;
+  /** The serviceId DoDomain sends this provider (a `-v2` sibling at GoDaddy). */
+  sentServiceId: string;
   verdict: TemplateVerdict;
   /** `YYYY-MM-DD` of the proven apply, when there is one. */
   provenDate: string | null;
   template: ProviderWatchTemplate | null;
+  /** Set when the cell is historical (carried from an earlier night). */
+  freshness: CellFreshness | null;
 }
 
 /**
@@ -227,6 +390,13 @@ export const WATCH_PROVIDER_DNS_PROVIDER_ID: Readonly<Record<string, string>> = 
   GoDaddy: "godaddy.com",
 };
 
+function sentServiceIdFor(provider: ProviderWatchProvider, serviceId: string): string {
+  const dnsProviderId = WATCH_PROVIDER_DNS_PROVIDER_ID[provider.name];
+  return dnsProviderId === undefined
+    ? serviceId
+    : templateServiceIdForDnsProvider(dnsProviderId, serviceId);
+}
+
 /**
  * The snapshot cell that says whether a customer at this provider can one-click
  * a registry template: the cell of the serviceId DoDomain actually SENDS there.
@@ -238,12 +408,7 @@ export function watchedTemplateCell(
   provider: ProviderWatchProvider,
   serviceId: string,
 ): ProviderWatchTemplate | null {
-  const dnsProviderId = WATCH_PROVIDER_DNS_PROVIDER_ID[provider.name];
-  const sentServiceId =
-    dnsProviderId === undefined
-      ? serviceId
-      : templateServiceIdForDnsProvider(dnsProviderId, serviceId);
-  return provider.templates[sentServiceId] ?? null;
+  return provider.templates[sentServiceIdFor(provider, serviceId)] ?? null;
 }
 
 export function templateVerdictRows(
@@ -259,26 +424,89 @@ export function templateVerdictRows(
     if (template === null || template.state === "unchecked") verdict = "unchecked";
     else if (template.state === "served") verdict = provenDate ? "one_click" : "served_unproven";
     else verdict = template.state;
-    return { serviceId, verdict, provenDate, template };
+    return {
+      serviceId,
+      sentServiceId: sentServiceIdFor(provider, serviceId),
+      verdict,
+      provenDate,
+      template,
+      freshness: cellFreshness(template),
+    };
   });
 }
 
+/** A row's status word and tone: the ONE vocabulary the provider pages use. */
+const TEMPLATE_VERDICT_COPY: Record<TemplateVerdict, { word: string; tone: CellTone }> = {
+  one_click: { word: "one-click, proven", tone: "ok" },
+  served_unproven: { word: "served, apply not proven", tone: "neutral" },
+  not_served: { word: "not served", tone: "neutral" },
+  regressed: { word: "regressed", tone: "bad" },
+  unchecked: { word: "unchecked", tone: "neutral" },
+};
+
+export function templateVerdictLabel(row: TemplateVerdictRow): { word: string; tone: CellTone } {
+  const copy = TEMPLATE_VERDICT_COPY[row.verdict];
+  return {
+    word: freshnessWord(copy.word, row.freshness),
+    tone: freshnessTone(copy.tone, row.freshness),
+  };
+}
+
+/** What the provider-level verdict claims:
+ *   one_click_all    every template one-click, measured on the snapshot's night;
+ *   one_click_some   some one-click on the snapshot's night;
+ *   served_unproven  served there, no proven apply;
+ *   manual           answers, serves none of the templates it answered for;
+ *   stale            every result is historical (no answer since `staleSince`):
+ *                    no current verdict, the last answers are dated;
+ *   unchecked        no result at all. */
 export type ProviderVerdictKind =
-  "one_click_all" | "one_click_some" | "served_unproven" | "manual" | "unchecked";
+  "one_click_all" | "one_click_some" | "served_unproven" | "manual" | "stale" | "unchecked";
 
 export interface ProviderVerdict {
   kind: ProviderVerdictKind;
   rows: TemplateVerdictRow[];
   total: number;
+  /** Rows measured on the snapshot's night only (a stale row is never counted here). */
   oneClick: number;
   servedUnproven: number;
   /** Templates not served there: set up with guided manual records. */
   manual: number;
+  /** Rows with no answer at all on the snapshot's night (the control or the
+   * template probe missed, nothing to carry): unknown, never counted as served
+   * or as not served (T-19821 Codex r5). */
+  unchecked: number;
+  /** The earliest `missedSince` among the unchecked rows, or null when none is dated. */
+  uncheckedSince: string | null;
+  /** Whether the provider's control probe answered on the snapshot's night: an
+   * unchecked row then means the TEMPLATE probe got no answer, never a control
+   * failure (T-20372). */
+  controlOk: boolean;
+  /** Rows carried from an earlier night (historical), and the earliest `missedSince` among them. */
+  stale: number;
+  staleSince: string | null;
+  /** Stale rows whose last answer was one-click: a proven apply tonight could not re-measure. */
+  staleOneClick: number;
   headline: string;
 }
 
+/** "2 were one-click, proven and 1 was not served": what the stale rows last said. */
+function lastAnswerSummary(rows: readonly TemplateVerdictRow[]): string {
+  const parts: string[] = [];
+  const say = (verdict: TemplateVerdict, what: string) => {
+    const n = rows.filter((r) => r.verdict === verdict).length;
+    if (n > 0) parts.push(`${n} ${n === 1 ? "was" : "were"} ${what}`);
+  };
+  say("one_click", "one-click, proven");
+  say("served_unproven", "served with no proven apply");
+  say("not_served", "not served");
+  say("regressed", "regressed");
+  return parts.join(" and ");
+}
+
 /** The provider-level verdict. A provider whose every template is unchecked has
- * no verdict at all; otherwise one-click is claimed only for proven applies. */
+ * no verdict at all; otherwise one-click is claimed only for proven applies
+ * measured on the snapshot's night, and historical rows are dated, never counted. */
 export function providerVerdict(
   provider: ProviderWatchProvider,
   serviceIds: readonly string[],
@@ -286,11 +514,28 @@ export function providerVerdict(
 ): ProviderVerdict {
   const rows = templateVerdictRows(provider, serviceIds, proven);
   const total = rows.length;
-  const count = (v: TemplateVerdict) => rows.filter((r) => r.verdict === v).length;
+  const staleRows = rows.filter((r) => r.freshness !== null);
+  const freshRows = rows.filter((r) => r.freshness === null);
+  const count = (v: TemplateVerdict) => freshRows.filter((r) => r.verdict === v).length;
   const oneClick = count("one_click");
   const servedUnproven = count("served_unproven");
   const unchecked = count("unchecked");
-  const manual = total - oneClick - servedUnproven - unchecked;
+  const uncheckedSince =
+    freshRows
+      .filter((r) => r.verdict === "unchecked")
+      .map((r) => r.template?.missedSince ?? "")
+      .filter(Boolean)
+      .sort()
+      .at(0) ?? null;
+  const controlOk = provider.control.ok;
+  const stale = staleRows.length;
+  const manual = total - oneClick - servedUnproven - unchecked - stale;
+  const staleSince =
+    staleRows
+      .map((r) => r.freshness?.missedSince ?? "")
+      .sort()
+      .at(0) ?? null;
+  const staleOneClick = staleRows.filter((r) => r.verdict === "one_click").length;
 
   // What the connect flow does where a template is SERVED but no apply is proven:
   // it OFFERS the provider's one-click approval (apps/web/src/lib/
@@ -298,16 +543,43 @@ export function providerVerdict(
   // records if the apply fails. DoDomain just does not PROMISE it, so the copy
   // says offered-not-proven, never "uses manual records".
   const unprovenSentence = `The connect flow offers the provider's one-click approval for ${servedUnproven === 1 ? "it" : "these"}, but DoDomain has not yet proven an end-to-end apply on this provider, so it does not promise it; if an apply fails the flow falls back to guided manual records verified the same way.`;
+  const usesManual = `${manual === 1 ? "uses" : "use"} guided manual records, verified against the authoritative nameservers.`;
   const manualSentence =
     manual === total
       ? "Setup uses guided manual records, verified against the authoritative nameservers."
-      : `The other ${manual} ${manual === 1 ? "uses" : "use"} guided manual records, verified against the authoritative nameservers.`;
+      : stale > 0 || unchecked > 0
+        ? `${manual} ${usesManual}`
+        : `The other ${manual} ${usesManual}`;
+  // A historical row is said to be one, dated, and never counted above.
+  const staleSentence =
+    stale === 0
+      ? ""
+      : `${stale} ${stale === 1 ? "result is" : "results are"} historical: the provider has not answered for ${stale === 1 ? "that template" : "those templates"} since ${staleSince}, and when it last answered, before then, ${lastAnswerSummary(staleRows)}. DoDomain does not count ${stale === 1 ? "it" : "them"} as today's state.`;
+
+  // An unanswered row is unknown: said, counted, and never folded into "does not serve".
+  const uncheckedSentence =
+    unchecked === 0
+      ? ""
+      : `${unchecked} ${unchecked === 1 ? "template got" : "templates got"} no answer on the latest probe${controlOk ? "" : " (the control probe failed)"}, so DoDomain does not count ${unchecked === 1 ? "it" : "them"} either way.`;
 
   let kind: ProviderVerdictKind;
   let headline: string;
   if (unchecked === total) {
     kind = "unchecked";
-    headline = "The last control probe failed, so there is no verdict for this provider yet.";
+    const since = uncheckedSince === null ? "" : ` (no answer since ${uncheckedSince})`;
+    // Name the probe that went silent (T-20372): with the control answering, the
+    // API is up and it is DoDomain's template probes that got no answer.
+    headline = controlOk
+      ? `Its Domain Connect API answers the control probe, but none of DoDomain's ${total} templates got an answer on the latest probe${since}, so there is no verdict for this provider yet.`
+      : `The last control probe failed${since}, so there is no verdict for this provider yet.`;
+  } else if (stale > 0 && oneClick + servedUnproven + manual === 0) {
+    kind = "stale";
+    headline = [
+      `No current verdict: ${provider.name}'s Domain Connect API has not answered for ${stale === total ? `any of DoDomain's ${total} templates` : `${stale} of DoDomain's ${total} templates`} since ${staleSince}. When it last answered, before then, ${lastAnswerSummary(staleRows)}. DoDomain does not count those results as today's state.`,
+      uncheckedSentence,
+    ]
+      .filter(Boolean)
+      .join(" ");
   } else if (oneClick === total) {
     kind = "one_click_all";
     headline = `One-click setup on all ${total} DoDomain templates, each apply proven on a real zone.`;
@@ -319,6 +591,8 @@ export function providerVerdict(
         ? `${servedUnproven} more ${servedUnproven === 1 ? "is" : "are"} served there with no end-to-end apply proven yet. ${unprovenSentence}`
         : "",
       manual > 0 ? manualSentence : "",
+      staleSentence,
+      uncheckedSentence,
     ]
       .filter(Boolean)
       .join(" ");
@@ -327,14 +601,40 @@ export function providerVerdict(
     headline = [
       `Serves ${servedUnproven} of ${total} DoDomain templates. ${unprovenSentence}`,
       manual > 0 ? manualSentence : "",
+      staleSentence,
+      uncheckedSentence,
     ]
       .filter(Boolean)
       .join(" ");
   } else {
     kind = "manual";
-    headline = `Its Domain Connect API answers, but it does not serve DoDomain's templates today. ${manualSentence}`;
+    headline =
+      stale === 0 && unchecked === 0
+        ? `Its Domain Connect API answers, but it does not serve DoDomain's templates today. ${manualSentence}`
+        : [
+            `Its Domain Connect API answers, but it serves none of the ${manual} DoDomain ${manual === 1 ? "template" : "templates"} it answered for.`,
+            manualSentence,
+            staleSentence,
+            uncheckedSentence,
+          ]
+            .filter(Boolean)
+            .join(" ");
   }
-  return { kind, rows, total, oneClick, servedUnproven, manual, headline };
+  return {
+    kind,
+    rows,
+    total,
+    oneClick,
+    servedUnproven,
+    manual,
+    unchecked,
+    uncheckedSince,
+    controlOk,
+    stale,
+    staleSince,
+    staleOneClick,
+    headline,
+  };
 }
 
 /** Which dedicated manual-setup guide (packages/core/src/guides.ts provider id)

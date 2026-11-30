@@ -9,6 +9,7 @@
 // truth) is exported either way.
 
 import { z } from "./zod-runtime.ts";
+import { VERIFICATION_OUTCOMES } from "./verify-types.ts";
 
 import { BRAND_COLOR_PATTERN, CONNECT_COPY_MAX_LENGTH, CONNECT_FONT_PRESETS } from "./branding.ts";
 import type { DnsLookupResult, ResolverView } from "./dns-lookup.ts";
@@ -36,7 +37,7 @@ import {
   TIER_SCOPES_FIELD,
   type TeamGrantSelection,
 } from "./team-grant.ts";
-import { MAX_SESSION_RECORDS, zRecord, zRecords } from "./records.ts";
+import { MAX_SESSION_RECORDS, recordNameLengthProblem, zRecord, zRecords } from "./records.ts";
 import {
   CA_ISSUER_DOMAIN_PATTERN,
   normalizeCaIssuerDomain,
@@ -120,7 +121,36 @@ function refineCreateSessionRecordFields(
   });
 }
 
-export const zCreateSessionInput = z.object({
+/**
+ * Creation-only DNS name-length rule (T-20432): every record's composed name
+ * `fqdnFor(host, domain)`, and a host-name value (CNAME/MX/SRV/NS), must fit DNS
+ * (records.ts `recordNameLengthProblem`: labels at most 63 octets, names at
+ * most 253, after IDNA to-ASCII). It needs `domain`, so it refines the whole
+ * body, not `records`. The issue lands at ["records", index, field] like every
+ * other record refusal, so the route answers the same invalid_request body.
+ * Never on zRecords: that also parses stored rows (the provider body builders
+ * re-check those right before a write).
+ */
+function refineCreateSessionRecordNames(
+  body: { domain: string; records: z.infer<typeof zRecords> },
+  ctx: z.RefinementCtx,
+): void {
+  body.records.forEach((record, index) => {
+    const problem = recordNameLengthProblem(record, body.domain);
+    if (problem !== null) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["records", index, problem.field],
+        message: problem.message,
+      });
+    }
+  });
+}
+
+// The body's fields without the object-level name refinement: zod 4 refuses
+// `.omit()` on a refined object, and the keyless body omits `appId`. Both
+// exported schemas below apply refineCreateSessionRecordNames themselves.
+const zCreateSessionFields = z.object({
   // W4 MCP: OAuth-token callers are TEAM-scoped (not app-scoped like a
   // dd_sk_ secret key), so they pass appId to pick which app the session
   // belongs to. API-key callers' app is implicit in the key; if an API-key
@@ -153,6 +183,8 @@ export const zCreateSessionInput = z.object({
     })
     .optional(),
 });
+
+export const zCreateSessionInput = zCreateSessionFields.superRefine(refineCreateSessionRecordNames);
 
 /** True when a URL string carries a userinfo component ("https://user:pw@host").
  * Browsers hide it, it travels with the request, and it is never something an
@@ -240,31 +272,30 @@ export type CreateSessionResponse = z.infer<typeof zCreateSessionResponse>;
 /** Bounds of the optional keyless `appName` (T-18036 review, issue 5). */
 const KEYLESS_APP_NAME_MAX = 60;
 
-export const zCreateKeylessSessionInput = zCreateSessionInput.omit({ appId: true }).extend({
-  /** The name the end user sees on the hosted connect page ("Connect your
-   * domain to <appName>"). Used only by the call that STARTS the keyless app
-   * (no Authorization); a call with a keyless key reuses the app as it is and
-   * ignores it. Absent: the app is named "Test app". Trimmed, 1 to
-   * KEYLESS_APP_NAME_MAX characters. */
-  appName: z
-    .string()
-    .trim()
-    .min(1, { message: "appName cannot be empty." })
-    .max(KEYLESS_APP_NAME_MAX, {
-      message: `appName is too long (${KEYLESS_APP_NAME_MAX} characters max).`,
-    })
-    .optional(),
-});
+export const zCreateKeylessSessionInput = zCreateSessionFields
+  .omit({ appId: true })
+  .extend({
+    /** The name the end user sees on the hosted connect page ("Connect your
+     * domain to <appName>"). Used only by the call that STARTS the keyless app
+     * (no Authorization); a call with a keyless key reuses the app as it is and
+     * ignores it. Absent: the app is named "Test app". Trimmed, 1 to
+     * KEYLESS_APP_NAME_MAX characters. */
+    appName: z
+      .string()
+      .trim()
+      .min(1, { message: "appName cannot be empty." })
+      .max(KEYLESS_APP_NAME_MAX, {
+        message: `appName is too long (${KEYLESS_APP_NAME_MAX} characters max).`,
+      })
+      .optional(),
+  })
+  .superRefine(refineCreateSessionRecordNames);
 
 export type CreateKeylessSessionInput = z.infer<typeof zCreateKeylessSessionInput>;
 
-/** The request header an ANONYMOUS keyless start carries its proof of work in
- * (T-18329): `<challenge>:<nonce>`, the challenge from a `428
- * KEYLESS_PROOF_REQUIRED` answer and a decimal nonce of at most
- * KEYLESS_PROOF_MAX_NONCE_DIGITS digits. One home for the server
- * (apps/web/src/lib/keyless-proof.ts) and the published spec. */
-export const KEYLESS_PROOF_HEADER = "DoDomain-Keyless-Proof";
-export const KEYLESS_PROOF_MAX_NONCE_DIGITS = 32;
+// The keyless proof header's name and nonce bound live in ./keyless-proof.ts,
+// zod-free, so browser code can import them without this module (and zod).
+export { KEYLESS_PROOF_HEADER, KEYLESS_PROOF_MAX_NONCE_DIGITS } from "./keyless-proof.ts";
 
 /** Where a keyless app stands against its lifetime allowance. `open` counts
  * unfinished sessions that may still become connections. */
@@ -1550,7 +1581,7 @@ export const zVerifySessionResponse = z.object({
       type: z.string(),
       present: z.boolean(),
       note: z.string(),
-      outcome: z.enum(["verified", "propagating", "absent", "indeterminate", "domain_not_found"]),
+      outcome: z.enum(VERIFICATION_OUTCOMES),
       /** DNS error code behind an unconfirmed check — "NS_RESOLUTION_FAILED"/the record
        * query's code on "indeterminate", the apex NS query's code on "domain_not_found". */
       authoritativeError: z.string().optional(),
@@ -1600,6 +1631,79 @@ export const zSharedSetupLinkResponse = z.object({
 });
 
 export type SharedSetupLinkResponse = z.infer<typeof zSharedSetupLinkResponse>;
+
+// ── GET /api/v1/sessions/:token/progress ──────────────────────────────────
+// What the hosted connect page reads while a provider window it opened is out
+// (embed cross-site fix, 2026-11-22). An iframe on a customer's site cannot
+// rely on any window link to that popup: our COOP cuts `window.opener`, the
+// opener's handle reads `closed` at once, and the iframe's BroadcastChannel is
+// partitioned under the customer's site. So the iframe asks the server.
+//
+// Deliberately small and credential-free. `providerStarts` counts the
+// session's one-click starts (one `oauth_authorize`/`started` attempt row per
+// start route) so the page can tell "a NEW hop began since I opened the
+// window" from a stale status. The `expired` arm exists for the Netlify revoke
+// cleanup alone: a session that expired while every revoke of its account-wide
+// Netlify grant failed still owes the customer that step. It reveals that
+// boolean and, for that cleanup only, the INDICES (into the session's own
+// requested records, which the page already holds) of the records an
+// incomplete rollback left to check. No token, record value, app, status
+// history or provider data.
+/** The eight `SessionStatus` values (packages/db schema.prisma), as the progress read reports them. */
+export const SESSION_PROGRESS_STATUSES = [
+  "pending",
+  "detected",
+  "authorizing",
+  "writing",
+  "verifying",
+  "verified",
+  "failed",
+  "expired",
+] as const;
+
+export const zSessionProgressResponse = z.discriminatedUnion("state", [
+  z.object({
+    state: z.literal("live"),
+    status: z.enum(SESSION_PROGRESS_STATUSES),
+    /** One-click starts recorded on this session so far (monotonic). */
+    providerStarts: z.number().int().nonnegative(),
+    /** The newest one-click start's approval is still open at the provider:
+     * its state is live and no callback has used it. True even when another
+     * verify moved `status` meanwhile (T-21041), so a waiting page never
+     * reads that verify as the hop's end. */
+    providerApprovalOpen: z.boolean(),
+    /** Every revoke of DoDomain's Netlify grant failed: the customer must revoke it by hand. */
+    netlifyRevokeUnconfirmed: z.boolean(),
+  }),
+  z.object({
+    state: z.literal("expired"),
+    /** The session expired with DoDomain's Netlify access unconfirmed removed. */
+    netlifyRevokeUnconfirmed: z.boolean(),
+    /** With that cleanup only: indices into the session's requested records an
+     * incomplete Netlify rollback left to check (sorted, distinct; else empty). */
+    netlifyCheckIndices: z.array(z.number().int().nonnegative()),
+    /** A Netlify approval was started on this session (T-20432 r7, gate r6
+     * M3): what makes the callback redirect's own revoke parameter
+     * believable to an open page after the expiry, exactly as a fresh load of
+     * that link decides (the row's flag may never have been written). */
+    netlifyApprovalStarted: z.boolean(),
+  }),
+]);
+
+export type SessionProgressResponse = z.infer<typeof zSessionProgressResponse>;
+
+// ── POST /api/v1/sessions/:token/<provider>/confirmation ───────────────────
+// The browser-bound token behind the hosted page's one-click confirm form
+// (T-20432 r3 for Netlify, r5 for every provider;
+// apps/web/src/lib/one-click-confirmation.ts). The same value is set as an
+// HttpOnly, SameSite=Strict cookie; the form posts it back to the start route,
+// which leaves for the provider only when the two match and the value is
+// unspent (it carries the session's start count at mint time).
+export const zOneClickConfirmationResponse = z.object({
+  confirmation: z.string().min(32).max(128),
+});
+
+export type OneClickConfirmationResponse = z.infer<typeof zOneClickConfirmationResponse>;
 
 // ── /api/v1/sessions/:token/spaceship/apply ─────────────────────────────────
 // The Spaceship API-key connect (dark until SPACESHIP_KEY_CONNECT_ENABLED). The

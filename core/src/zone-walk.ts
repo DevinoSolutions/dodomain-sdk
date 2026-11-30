@@ -222,7 +222,7 @@ export async function zoneNameServers(
 /** The real parent lookup, or none when the caller pinned NS answers offline. */
 export function defaultParentNs(
   injectedResolver: boolean,
-  bounds: Pick<DelegationDeps, "dnsTimeoutMs" | "dnsTries"> = {},
+  bounds: Pick<DelegationDeps, "dnsTimeoutMs" | "dnsTries" | "signal"> = {},
 ): ZoneNsDeps["parentNs"] {
   return injectedResolver ? undefined : (zone: string) => parentDelegatedNs(zone, bounds);
 }

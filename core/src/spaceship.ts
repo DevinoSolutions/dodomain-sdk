@@ -15,9 +15,11 @@ import { apexOf } from "./apex.ts";
 import { emailPolicyKindOf } from "./email-records.ts";
 import {
   allowsCoexistingValues,
+  hasAddressRecordConflict,
   isSpaceshipWritable,
   recordAnswerMatches,
   requiresPriority,
+  writtenTtl,
 } from "./record-capabilities.ts";
 import { fqdnFor, zoneRelativeName, zRecords, type SessionRecord } from "./records.ts";
 import { z } from "./zod-runtime.ts";
@@ -31,10 +33,10 @@ export interface SpaceshipCredentials {
   apiSecret: string;
 }
 
-// The record write's TTL bounds, from the docs' `ttl` schema on every
-// `*ResourceRecordCreateOrUpdateItem` ("minimum: 60, maximum: 3600").
-const SPACESHIP_MIN_TTL = 60;
-const SPACESHIP_MAX_TTL = 3600;
+// The record write's TTL bounds (the docs' `ttl` schema on every
+// `*ResourceRecordCreateOrUpdateItem`, "minimum: 60, maximum: 3600") live in
+// record-capabilities.ts TIER_TTL_RULES, so the record approval shows the TTL
+// this writer sends (writtenTtl).
 // GET /v1/dns/records/{domain}: `take` is required and accepts 1..500, but the
 // documented 200 body caps `items` at maxItems 100, so pages are read 100 at a
 // time. A zone we cannot read whole is refused (see readZone).
@@ -108,10 +110,6 @@ export type SpaceshipRecordItem = { type: string; name: string; ttl?: number } &
   | { exchange: string; preference: number }
 );
 
-function clampTtl(ttl: number): number {
-  return Math.min(SPACESHIP_MAX_TTL, Math.max(SPACESHIP_MIN_TTL, ttl));
-}
-
 /**
  * The `items` a save-records call carries for these session records, named
  * relative to `zone`. Every record is composed against the SESSION domain
@@ -135,7 +133,8 @@ export function spaceshipRecordItems(
     if (!fqdn || (fqdn !== zone && !fqdn.endsWith(`.${zone}`))) throw new SpaceshipError("records");
     if (record.ttl !== undefined && record.ttl <= 0) throw new SpaceshipError("records");
     const name = zoneRelativeName(fqdn, zone);
-    const ttl = record.ttl === undefined ? {} : { ttl: clampTtl(record.ttl) };
+    const written = writtenTtl("spaceship_api_key", record.ttl);
+    const ttl = written === null ? {} : { ttl: written };
     const value = record.value.trim();
     if (!value) throw new SpaceshipError("records");
     if (requiresPriority(record.type)) {
@@ -257,6 +256,17 @@ export function planSpaceshipWrite(
 ): SessionRecord[] {
   const normalized = normalizeDomain(domain);
   const toWrite: SessionRecord[] = [];
+  if (
+    hasAddressRecordConflict(
+      records.map((record) => ({
+        name: zoneRelativeName(domainToASCII(fqdnFor(record.host, normalized)).toLowerCase(), zone),
+        type: record.type,
+        value: record.value,
+      })),
+      existing.map((record) => ({ ...record, value: record.answer })),
+    )
+  )
+    throw new SpaceshipError("conflict");
   for (const record of records) {
     const name = zoneRelativeName(
       domainToASCII(fqdnFor(record.host, normalized)).toLowerCase(),

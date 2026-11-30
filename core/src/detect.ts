@@ -225,7 +225,10 @@ const NS_MAP: Array<
   // them, so the label names both. LAST on purpose: a zone that pairs NS1 with
   // another host's NS (squarespace.com + squarespacedns.com, linkedin.com +
   // azure-dns) matches that host's row first. netlifydns.com serves only
-  // Netlify's own zones.
+  // Netlify's own zones. Like DigitalOcean above, the row stays guided: web's
+  // own-api-one-click table layers the configured Netlify OAuth offer on it,
+  // and a zone that turns out to be NS1's (not in the signed-in Netlify
+  // account) falls back to guided setup with the `ownership` notice.
   {
     re: /\bdns\d+\.p\d+\.nsone\.net$/i,
     provider: "netlify",

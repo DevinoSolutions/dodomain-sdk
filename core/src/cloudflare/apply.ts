@@ -41,9 +41,12 @@ import { fqdnFor, type SessionRecord } from "../records.ts";
 import { isNsAtZoneApex } from "../apex.ts";
 import {
   allowsCoexistingValues,
+  hasAddressRecordConflict,
+  isAddressRecordType,
   expectedAnswerFor,
   isTier1Writable,
   recordValueMatches,
+  RECORD_TYPES,
   type RecordType,
 } from "../record-capabilities.ts";
 import { emailPolicyKindOf, mergeSpfRecordTerms } from "../email-records.ts";
@@ -115,6 +118,54 @@ export async function applySessionRecords(
   const verifyRecordViaApiFn = deps.verifyRecordViaApi ?? verifyRecordViaApi;
 
   const results: RecordApplyResult[] = [];
+
+  // Snapshot BOTH families for every requested address name before ANY write,
+  // including a TXT create or SPF merge earlier in the batch.
+  const requested = records.map((rec) => ({
+    name: fqdnFor(rec.host, ctx.domain).replace(/\.$/, "").toLowerCase(),
+    type: rec.type,
+    value: rec.value,
+  }));
+  const addressNames = [
+    ...new Set(requested.filter((r) => isAddressRecordType(r.type)).map((r) => r.name)),
+  ];
+  const addressSnapshot = (
+    await Promise.all(
+      addressNames.map(async (name) =>
+        (
+          await Promise.all(
+            RECORD_TYPES.filter(isAddressRecordType).map(async (type) =>
+              (await listRecordsFn(ctx.token, ctx.zoneId, type, name)).map((r) => ({
+                name,
+                type,
+                value: r.content,
+              })),
+            ),
+          )
+        ).flat(),
+      ),
+    )
+  ).flat();
+  if (hasAddressRecordConflict(requested, addressSnapshot)) {
+    return {
+      allLive: false,
+      results: records.map((rec, i) => {
+        const wanted = requested[i]!;
+        const atName = addressSnapshot.filter((r) => r.name === wanted.name);
+        const foreign = isAddressRecordType(rec.type)
+          ? atName.find((record) => hasAddressRecordConflict(requested, [record]))
+          : undefined;
+        return {
+          type: rec.type,
+          fqdn: wanted.name,
+          writable: isTier1Writable(rec.type),
+          present: foreign !== undefined,
+          match: false,
+          actual: foreign?.value ?? null,
+        };
+      }),
+    };
+  }
 
   for (const rec of records) {
     const fqdn = fqdnFor(rec.host, ctx.domain);
@@ -203,7 +254,7 @@ export async function applySessionRecords(
         }
       } else if (
         existingSpf.length === 0 &&
-        (existing.length === 0 || allowsCoexistingValues(rec.type))
+        (existing.length === 0 || allowsCoexistingValues(rec.type) || isAddressRecordType(rec.type))
       ) {
         // content/priority, or SRV/CAA's structured `data` (cloudflare/dns.ts).
         const input: DnsRecordInput = {

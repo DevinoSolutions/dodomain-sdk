@@ -5,12 +5,13 @@
 export * from "./domain-connect-types.ts";
 export * from "./verify-types.ts";
 export * from "./discovery.ts";
+export * from "./domain-connect-errors.ts";
 export * from "./applyUrl.ts";
 export * from "./sign.ts";
 export * from "./recipes.ts";
 // The Domain Connect template registry recipes.ts matches over — data only.
 export * from "./domain-connect-templates.ts";
-export { verifyRecord, verifyRecords } from "./verify.ts";
+export { verifyRecord, verifyRecords, type VerifyDeps } from "./verify.ts";
 // Post-verify TLS-issuance advisories (CAA + stale `_acme-challenge`), read
 // through verify.ts's own resolver path. Advice about the step AFTER ours —
 // never an input to a verify verdict.

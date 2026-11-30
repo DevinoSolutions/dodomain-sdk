@@ -23,6 +23,74 @@ const MX: ExpectedRecord = {
   priority: 10,
 };
 
+for (const [type, value, other, foreign] of [
+  ["A", "192.0.2.1", "AAAA", "2001:db8::9"],
+  ["AAAA", "2001:db8::1", "A", "192.0.2.9"],
+] as const) {
+  test(`verification refuses matching ${type} beside an unrequested ${other}`, async () => {
+    const resolver = fakeResolver({
+      resolve4: async () => [type === "A" ? value : foreign],
+      resolve6: async () => [type === "AAAA" ? value : foreign],
+    });
+    const result = await verifyRecord(
+      { type, fqdn: "www.example.com", expect: value },
+      {
+        zone: "example.com",
+        resolver,
+        authoritativeResolverFor: authoritativeReturning(resolver),
+      },
+    );
+    assert.equal(result.present, false);
+    assert.equal(result.outcome, "address_conflict");
+    assert.match(result.note, /unrequested A or AAAA/);
+    assert.deepEqual(result.authoritativeFound, [value]);
+  });
+}
+
+test("verification accepts the complete requested dual-family set and rejects a foreign same-family member", async () => {
+  const resolver = fakeResolver({
+    resolve4: async () => ["192.0.2.1", "192.0.2.2"],
+    resolve6: async () => ["2001:db8::1"],
+  });
+  const deps = {
+    zone: "example.com",
+    resolver,
+    authoritativeResolverFor: authoritativeReturning(resolver),
+  };
+  const expected: ExpectedRecord[] = [
+    { type: "A", fqdn: "www.example.com", expect: "192.0.2.1" },
+    { type: "A", fqdn: "WWW.EXAMPLE.COM.", expect: "192.0.2.2" },
+    { type: "AAAA", fqdn: "www.example.com", expect: "2001:db8::1" },
+  ];
+  assert.ok(
+    (await verifyRecords(expected, deps)).every((r) => r.present && r.outcome === "verified"),
+  );
+  const conflict = await verifyRecords([expected[0]!, expected[2]!], deps);
+  assert.ok(conflict.every((r) => !r.present && r.outcome === "address_conflict"));
+});
+
+test("verification cannot confirm an address when the other family times out, but permits confirmed absence", async () => {
+  for (const code of ["ETIMEOUT", "ENODATA", "ENOTFOUND"]) {
+    const resolver = fakeResolver({
+      resolve4: async () => ["192.0.2.1"],
+      resolve6: async () => {
+        throw Object.assign(new Error("fake DNS failure"), { code });
+      },
+    });
+    const result = await verifyRecord(
+      { type: "A", fqdn: "www.example.com", expect: "192.0.2.1" },
+      {
+        zone: "example.com",
+        resolver,
+        authoritativeResolverFor: authoritativeReturning(resolver),
+      },
+    );
+    assert.equal(result.present, code !== "ETIMEOUT");
+    assert.equal(result.outcome, code === "ETIMEOUT" ? "indeterminate" : "verified");
+    if (code === "ETIMEOUT") assert.equal(result.authoritativeError, code);
+  }
+});
+
 test("MX matches when exchange AND priority both match", () => {
   assert.equal(matches(["10 feedback-smtp.us-east-1.amazonses.com"], MX), true);
 });

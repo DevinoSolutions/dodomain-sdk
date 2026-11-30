@@ -51,6 +51,12 @@ export const MESSAGE_TYPES = {
   // its type switch, exactly as an older widget build does for any type it
   // does not know.
   POPUP_VERIFIED: "dodomain:popup-verified",
+  // The same same-origin handoff for a popup that came back to an EXPIRED
+  // session (T-20432 r4, gate r3 M3): the Netlify callback outlived the
+  // session while every revoke of the account-wide grant failed, so the popup
+  // renders the revoke cleanup page and tells the iframe to show it too.
+  // Never integrator-facing; the widget falls through its type switch.
+  POPUP_EXPIRED: "dodomain:popup-expired",
 } as const;
 
 // BroadcastChannel name for the popup handoff above, per session token. The
@@ -102,4 +108,24 @@ export type DoDomainMessage =
   | { type: typeof MESSAGE_TYPES.READY }
   | { type: typeof MESSAGE_TYPES.ERROR; code: string }
   | { type: typeof MESSAGE_TYPES.HEIGHT; height: number }
-  | { type: typeof MESSAGE_TYPES.POPUP_VERIFIED; token: string; domain: string };
+  | {
+      type: typeof MESSAGE_TYPES.POPUP_VERIFIED;
+      token: string;
+      domain: string;
+      /** T-20432 r3 (gate r2, M3): the popup's server render saw every revoke of
+       * the session's account-wide Netlify grant fail (or could not store that
+       * it did). The iframe must show the "revoke DoDomain in Netlify" step;
+       * absent (an older popup build) reads as false. */
+      netlifyRevokeUnconfirmed?: boolean;
+    }
+  | {
+      type: typeof MESSAGE_TYPES.POPUP_EXPIRED;
+      token: string;
+      /** Required, unlike POPUP_VERIFIED's: this message exists only to carry
+       * the revoke cleanup step across an expired session. */
+      netlifyRevokeUnconfirmed: boolean;
+      /** Indices into the session's requested records that an incomplete
+       * rollback left for the customer to check (empty when none). Indices
+       * only: the iframe names them from its own copy of the records. */
+      netlifyCheck: number[];
+    };

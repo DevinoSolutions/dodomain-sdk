@@ -3,8 +3,24 @@
 
 import { z } from "./zod-runtime.ts";
 
+import { emailPolicyKindOf } from "./email-records.ts";
 import type { ExpectedRecord } from "./verify-types.ts";
-import { CAA_TAGS, expectedAnswerFor, isRecordType, RECORD_TYPES } from "./record-capabilities.ts";
+import {
+  CAA_ISSUER_CRITICAL_FLAG,
+  CAA_TAG_MEANINGS,
+  CAA_TAGS,
+  expectedAnswerFor,
+  isRecordType,
+  RECORD_PARAMETER_FIELDS,
+  RECORD_TYPES,
+  TIER_TTL_RULES,
+  valueIsHostname,
+  writtenTtl,
+  type ConnectWriteTier,
+  type RecordParameterField,
+  type RecordParameterKey,
+  type RecordType,
+} from "./record-capabilities.ts";
 
 // Re-exported so `@dodomain/core/records` (the client-safe subpath) is the one
 // place both the record helpers AND the record-type capability source are
@@ -81,6 +97,92 @@ export function fqdnFor(host: string, domain: string): string {
   if (h === "@" || h === "" || h === domain) return domain;
   if (h.endsWith(`.${domain}`)) return h;
   return `${h}.${domain}`;
+}
+
+// ── DNS name length (T-20432) ───────────────────────────────────────────────
+// RFC 1035 §2.3.4: a label is at most 63 octets and a name at most 255 octets
+// on the wire, which is 253 characters in text form without the trailing root
+// dot. Measured in the ASCII (punycode) form, since that is what every
+// provider stores. Until this existed, a session record whose host was one
+// 70-character label was accepted at creation and only refused by the
+// provider mid-apply (Netlify answered 422 on prod, 2026-11-21).
+
+/** Longest DNS label, in octets of its ASCII (punycode) form. */
+export const MAX_DNS_LABEL_OCTETS = 63;
+/** Longest DNS name in text form, without the trailing root dot. */
+export const MAX_DNS_NAME_OCTETS = 253;
+
+const ASCII_LABEL = /^[\x20-\x7e]*$/;
+// Characters a URL would read as structure (userinfo, port, path, a dot the
+// IDNA mapping produces) rather than as part of one host label.
+const URL_STRUCTURE = /[\s@/\\:?#[\]%.]/;
+
+/** Octets of one label after IDNA to-ASCII. Uses WHATWG URL host parsing (the
+ * same UTS #46 mapping browsers and node:url apply), so this stays client-safe:
+ * this module ships to the browser and must not import node: builtins. A label
+ * URL parsing will not convert is measured by its UTF-8 octets instead, which
+ * is what would go on the wire if it were sent as is. */
+function labelOctets(label: string): number {
+  if (ASCII_LABEL.test(label)) return label.length;
+  if (!URL_STRUCTURE.test(label)) {
+    try {
+      const host = new URL(`http://${label}.invalid`).hostname;
+      const ascii = host.slice(0, -".invalid".length);
+      if (ascii !== "" && !ascii.includes(".")) return ascii.length;
+    } catch {
+      // Not convertible: measured as UTF-8 below.
+    }
+  }
+  return new TextEncoder().encode(label).length;
+}
+
+/**
+ * Why `name` cannot exist in DNS because of its length, or null when it can:
+ * every label 1 to MAX_DNS_LABEL_OCTETS octets and the whole name at most
+ * MAX_DNS_NAME_OCTETS, both measured after IDNA to-ASCII and without one
+ * trailing root dot. Wildcard `*` and underscore labels are ordinary labels
+ * here. The root itself (an empty name, or "." as in a null MX) is fine.
+ * Length only: what characters a label may carry is not this function's call.
+ */
+export function dnsNameLengthProblem(name: string): string | null {
+  const trimmed = name.trim().replace(/\.$/, "");
+  if (trimmed === "") return null;
+  const labels = trimmed.split(".");
+  let total = labels.length - 1;
+  for (const label of labels) {
+    const octets = labelOctets(label);
+    if (octets === 0) return `"${trimmed}" has an empty label (two dots in a row).`;
+    if (octets > MAX_DNS_LABEL_OCTETS) {
+      return `"${trimmed}" has a label of ${octets} characters; a DNS label is at most ${MAX_DNS_LABEL_OCTETS}.`;
+    }
+    total += octets;
+  }
+  if (total > MAX_DNS_NAME_OCTETS) {
+    return `"${trimmed}" is ${total} characters long; a DNS name is at most ${MAX_DNS_NAME_OCTETS}.`;
+  }
+  return null;
+}
+
+/**
+ * THE length gate for one session record, shared by every layer that must
+ * refuse an impossible name (T-20432): session creation
+ * (schemas.ts zCreateSessionInput) and the provider body builders right before
+ * a write (netlify.ts netlifyRecordBodies), which also covers rows stored
+ * before creation refused them. Checks the composed name `fqdnFor(host,
+ * domain)` and, for a type whose value is a host name (record-capabilities.ts
+ * HOSTNAME_VALUE_TYPES), the value too. Null when both fit.
+ */
+export function recordNameLengthProblem(
+  record: Pick<SessionRecord, "type" | "host" | "value">,
+  domain: string,
+): { field: "host" | "value"; message: string } | null {
+  const nameProblem = dnsNameLengthProblem(fqdnFor(record.host, domain));
+  if (nameProblem !== null) return { field: "host", message: nameProblem };
+  if (valueIsHostname(record.type)) {
+    const valueProblem = dnsNameLengthProblem(record.value);
+    if (valueProblem !== null) return { field: "value", message: valueProblem };
+  }
+  return null;
 }
 
 // Inverse of fqdnFor over the registrable ZONE (issue #41): the name a user
@@ -173,6 +275,135 @@ export function recordHostWarnings(records: SessionRecord[], domain: string): Re
         fqdn,
       };
     });
+}
+
+// ── The record approval's rows (T-20432 r6, security gate r5 Medium) ────────
+
+/** One labelled row of a record as the customer approves it. `value` is the
+ * exact text (the full name for `host`, the number as written for numeric
+ * fields); `note` is plain-language context shown beside it, never instead;
+ * `setBy` names who chose a value the session did not ask for (a TTL the
+ * writer fixes itself), null when the value is the session's own. */
+export interface RecordDisplayField {
+  key: keyof SessionRecord;
+  label: string;
+  value: string;
+  note: string | null;
+  setBy: string | null;
+}
+
+/** The label of every field of the record shape. `satisfies` over EVERY key of
+ * zRecord: a field added to the schema fails typecheck here until it is named. */
+const RECORD_FIELD_LABELS = {
+  type: "Type",
+  host: "Name",
+  value: "Value",
+  priority: "Priority",
+  ttl: "TTL",
+  weight: "Weight",
+  port: "Port",
+  flags: "Flags",
+  tag: "Tag",
+} as const satisfies Readonly<Record<keyof SessionRecord, string>>;
+
+// Every field of the record shape beyond type, name and TTL (which every type
+// carries and recordDisplayFields renders itself) must be listed for at least
+// one type in RECORD_PARAMETER_FIELDS: a field a writer could send but no row
+// shows fails typecheck on this line.
+type ListedParameterKey = (typeof RECORD_PARAMETER_FIELDS)[RecordType][number]["key"];
+type UnshownRecordField = Exclude<
+  keyof SessionRecord,
+  "type" | "host" | "ttl" | ListedParameterKey
+>;
+const EVERY_RECORD_FIELD_IS_SHOWN: [UnshownRecordField] extends [never] ? true : never = true;
+void EVERY_RECORD_FIELD_IS_SHOWN;
+
+function parameterNote(record: SessionRecord, key: RecordParameterKey): string | null {
+  if (record.type !== "CAA") return null;
+  if (key === "tag" && record.tag !== undefined) return CAA_TAG_MEANINGS[record.tag];
+  if (key === "flags" && record.flags !== undefined) {
+    return (record.flags & CAA_ISSUER_CRITICAL_FLAG) === 0 ? null : "issuer critical";
+  }
+  return null;
+}
+
+/**
+ * THE rows a record is approved by, for every surface that asks a customer to
+ * approve records before a write (the one-click confirm panel and the Spaceship
+ * key form, apps/web components/connect/one-click-confirm-panel.ts): type, full
+ * name, then every type-specific field from RECORD_PARAMETER_FIELDS, then the
+ * TTL when `tier` writes one (record-capabilities.ts writtenTtl: the value
+ * shown is the value sent, clamped where the writer clamps). A field the record
+ * does not carry is left out (a legacy MX with no priority), never shown blank.
+ * Pinned against every writer's body: a field that changes what a writer sends
+ * changes these rows, and a TTL row appears exactly when the writer sends it.
+ */
+export function recordDisplayFields(
+  record: SessionRecord,
+  domain: string,
+  tier: ConnectWriteTier,
+): RecordDisplayField[] {
+  const rows: RecordDisplayField[] = [
+    { key: "type", label: RECORD_FIELD_LABELS.type, value: record.type, note: null, setBy: null },
+    {
+      key: "host",
+      label: RECORD_FIELD_LABELS.host,
+      value: fqdnFor(record.host, domain),
+      note: null,
+      setBy: null,
+    },
+  ];
+  const fields: readonly RecordParameterField[] = RECORD_PARAMETER_FIELDS[record.type];
+  for (const field of fields) {
+    const raw = record[field.key];
+    if (raw === undefined) continue;
+    rows.push({
+      key: field.key,
+      label: field.label,
+      value: String(raw),
+      note: parameterNote(record, field.key),
+      setBy: null,
+    });
+  }
+  const ttl = ttlRow(record, tier);
+  if (ttl !== null) rows.push(ttl);
+  return rows;
+}
+
+/** The TTL row: the TTL the writer writes and who chose it (record-
+ * capabilities.ts TIER_TTL_RULES), or null when the tier sends only a
+ * requested TTL and none was requested. */
+function ttlRow(record: SessionRecord, tier: ConnectWriteTier): RecordDisplayField | null {
+  const rule = TIER_TTL_RULES[tier];
+  const row = (value: string, note: string, setBy: string | null): RecordDisplayField => ({
+    key: "ttl",
+    label: RECORD_FIELD_LABELS.ttl,
+    value,
+    note,
+    setBy,
+  });
+  // Words, not a number, where no number can be named: the panel renders a
+  // TTL value that is not digits as text (one-click-confirm-panel.ts).
+  if (rule.kind === "domain_wide")
+    return row("Unchanged", "one TTL for the whole domain", rule.setBy);
+  const spf = record.type === "TXT" && emailPolicyKindOf(record.value) === "spf";
+  if (rule.kind === "fixed" && spf && rule.spf === "provider")
+    return row("Not sent", "the SPF merges into the zone's SPF record", "your provider");
+  const ttl = writtenTtl(tier, record.ttl);
+  if (ttl === null) return null;
+  if (rule.kind === "fixed")
+    return row(
+      String(ttl),
+      spf ? "seconds (an SPF merged into an existing one keeps its own)" : "seconds",
+      rule.setBy,
+    );
+  return row(
+    String(ttl),
+    rule.kind === "requested" && rule.existingSetKeepsItsTtl
+      ? `seconds (a name that already has ${record.type} records keeps its own)`
+      : "seconds",
+    null,
+  );
 }
 
 // FIX(F-002): filters via the single capability source (isRecordType) instead of

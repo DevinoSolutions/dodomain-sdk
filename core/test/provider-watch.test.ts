@@ -68,3 +68,20 @@ test("a served template always carries a firstSeen date, and drift is only ever 
     }
   }
 });
+
+test("a stale cell carries its missedSince and miss, and only a definite state is ever carried", () => {
+  const snapshot = zProviderWatchSnapshot.parse(JSON.parse(readFileSync(SNAPSHOT_PATH, "utf8")));
+  for (const provider of snapshot.providers) {
+    for (const [serviceId, template] of Object.entries(provider.templates)) {
+      const where = `${provider.name} / ${serviceId}`;
+      if (template.stale) {
+        assert.notEqual(template.state, "unchecked", `${where}: an unchecked cell marked stale`);
+        assert.ok(template.missedSince, `${where}: stale without missedSince`);
+        assert.ok(template.miss, `${where}: stale without the miss it records`);
+      } else {
+        assert.equal(template.missedSince, undefined, `${where}: missedSince on a measured cell`);
+        assert.equal(template.miss, undefined, `${where}: miss on a measured cell`);
+      }
+    }
+  }
+});

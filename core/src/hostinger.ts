@@ -7,6 +7,7 @@ import { apexOf } from "./apex.ts";
 import { emailPolicyKindOf } from "./email-records.ts";
 import {
   allowsCoexistingValues,
+  hasAddressRecordConflict,
   isHostingerWritable,
   recordAnswerMatches,
   requiresPriority,
@@ -346,6 +347,19 @@ export async function applyHostingerRecords(
     );
     if (!current.success) throw new HostingerError("read");
     const existing = normalizeZone(current.data, zone);
+    if (
+      hasAddressRecordConflict(
+        input.records.map((record) => ({
+          name: zoneRelativeName(domainToASCII(fqdnFor(record.host, domain)).toLowerCase(), zone),
+          type: record.type,
+          value: record.value,
+        })),
+        existing.flatMap((set) =>
+          set.active.map((value) => ({ name: set.name, type: set.type, value })),
+        ),
+      )
+    )
+      throw new HostingerError("conflict");
     // Appending an incompatible address/mail route or a second SPF policy is
     // unsafe even with overwrite:false. Leave it visible for guided resolution.
     const recordsToWrite: SessionRecord[] = [];
@@ -397,9 +411,11 @@ export async function applyHostingerRecords(
     await operate();
     settled = { ok: true };
   } catch (error) {
-    // Every provider failure is already a fixed-stage HostingerError; anything
-    // else is a defect here and keeps its own error for the caller to report.
-    settled = { ok: false, error: error instanceof Error ? error : new HostingerError("exchange") };
+    // Unexpected exceptions can also include a credential-bearing response.
+    settled = {
+      ok: false,
+      error: error instanceof HostingerError ? error : new HostingerError("write"),
+    };
   }
   // The outcome is fixed before the revoke runs, so a revoke failure can
   // only ever be reported next to it, never in its place.

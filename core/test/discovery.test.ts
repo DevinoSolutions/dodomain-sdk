@@ -313,9 +313,7 @@ test("owning-zone discovery: nothing answers -> fail-closed with the APEX's erro
   const deps = walkDeps(log, ["customer.com"], {});
   await assert.rejects(
     () => discoverOwningZone("status.customer.com", deps),
-    (e: unknown) =>
-      e instanceof DiscoveryError &&
-      /No _domainconnect TXT for customer\.com/.test((e as Error).message),
+    (e: unknown) => e instanceof DiscoveryError && e.message === "No _domainconnect TXT",
   );
 });
 

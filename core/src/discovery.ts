@@ -24,6 +24,7 @@
 // undici/node:dns policy itself. Enforced by scripts/check-discovery-guard-bans.sh.
 
 import { sharedBoundedResolver } from "./dns-defaults.ts";
+import { domainConnectNetworkCode } from "./domain-connect-errors.ts";
 import { templateServiceIdForDnsProvider } from "./domain-connect-templates.ts";
 import type { DomainConnectProviderSettings } from "./domain-connect-types.ts";
 import type { ZoneWalkDeps } from "./zone-walk.ts";
@@ -49,7 +50,7 @@ export function sanitizeProviderHost(raw: string): string {
     v.includes("#") ||
     !PREFIX_RE.test(v)
   ) {
-    throw new DiscoveryError(`Invalid _domainconnect prefix: ${JSON.stringify(raw)}`);
+    throw new DiscoveryError("Invalid _domainconnect prefix");
   }
   return v.toLowerCase();
 }
@@ -59,9 +60,9 @@ export function assertHttps(url: string): string {
   try {
     u = new URL(url);
   } catch {
-    throw new DiscoveryError(`Not a valid URL: ${url}`);
+    throw new DiscoveryError("Not a valid provider URL");
   }
-  if (u.protocol !== "https:") throw new DiscoveryError(`Endpoint must be https: ${url}`);
+  if (u.protocol !== "https:") throw new DiscoveryError("Provider endpoint must be https");
   return url;
 }
 
@@ -121,6 +122,17 @@ async function defaultFetchJson(url: string) {
   return { ok: r.ok, status: r.status, json };
 }
 
+async function fetchDiscoveryJson(url: string, deps: DiscoveryDeps) {
+  try {
+    return await (deps.fetchJson ?? defaultFetchJson)(url);
+  } catch (error) {
+    // No upstream text escapes this function, even through a nested cause.
+    throw Object.assign(new Error("Domain Connect transport failed"), {
+      code: domainConnectNetworkCode(error),
+    });
+  }
+}
+
 export interface DiscoveryResult {
   domain: string;
   providerHost: string;
@@ -130,27 +142,23 @@ export interface DiscoveryResult {
 /** Full discovery: TXT lookup -> settings fetch -> parsed settings. */
 export async function discover(domain: string, deps: DiscoveryDeps = {}): Promise<DiscoveryResult> {
   const txt = deps.resolveTxt ?? ((host: string) => sharedBoundedResolver().resolveTxt(host));
-  const fetchJson = deps.fetchJson ?? defaultFetchJson;
 
   let records: string[][];
   try {
     records = await txt(`_domainconnect.${domain}`);
   } catch {
-    throw new DiscoveryError(
-      `No _domainconnect TXT for ${domain} (provider may not support Domain Connect)`,
-    );
+    throw new DiscoveryError("No _domainconnect TXT");
   }
   const flat = records.map((parts) => parts.join("")).filter(Boolean);
-  if (!flat.length) throw new DiscoveryError(`Empty _domainconnect TXT for ${domain}`);
+  if (!flat.length) throw new DiscoveryError("Empty _domainconnect TXT");
 
   const providerHost = sanitizeProviderHost(flat[0]!);
   const sUrl = settingsUrl(providerHost, domain);
-  const res = await fetchJson(sUrl);
+  const res = await fetchDiscoveryJson(sUrl, deps);
   // Per draft-02: a 404 means the provider does not host this zone, even though
   // the TXT resolved (e.g. stale record). Treat as "not supported".
-  if (res.status === 404)
-    throw new DiscoveryError(`Provider at ${providerHost} does not host zone ${domain} (404)`);
-  if (!res.ok) throw new DiscoveryError(`settings fetch failed (${res.status}) for ${domain}`);
+  if (res.status === 404) throw new DiscoveryError("Provider does not host zone (404)");
+  if (!res.ok) throw new DiscoveryError("Domain Connect settings fetch failed");
   const settings = parseSettings(res.json);
   return { domain, providerHost, settings };
 }
@@ -253,10 +261,9 @@ export async function isTemplateSupported(
   serviceId: string,
   deps: DiscoveryDeps = {},
 ): Promise<boolean> {
-  const fetchJson = deps.fetchJson ?? defaultFetchJson;
   const url = templateSupportUrl(urlAPI, providerId, serviceId);
-  const res = await fetchJson(url);
+  const res = await fetchDiscoveryJson(url, deps);
   if (res.status === 200) return true;
   if (res.status === 404) return false;
-  throw new DiscoveryError(`template support check returned ${res.status} for ${serviceId}`);
+  throw new DiscoveryError("Domain Connect template support check failed");
 }
