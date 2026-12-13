@@ -9,6 +9,9 @@ import { applyNamecheapRecords } from "../src/namecheap.ts";
 import { applyNetlifyRecords } from "../src/netlify.ts";
 import { applyOvhRecords, requestOvhConsent } from "../src/ovh.ts";
 import { applySpaceshipRecords } from "../src/spaceship.ts";
+import { applyGandiRecords } from "../src/gandi.ts";
+import { applyInfomaniakRecords } from "../src/infomaniak.ts";
+import { applyIonosRecords } from "../src/ionos.ts";
 import type { SessionRecord } from "../src/records.ts";
 import { discover } from "../src/discovery.ts";
 
@@ -166,6 +169,36 @@ export const providerFailureRunners: {
       outcomeError(
         applySpaceshipRecords(
           { ...input(), credentials: { apiKey: "mock-key", apiSecret: "mock-secret" } },
+          fetcher,
+        ),
+      ),
+  },
+  {
+    name: "Gandi",
+    run: (fetcher) =>
+      outcomeError(
+        applyGandiRecords({ ...input(), credentials: { token: "mock-gandi-token" } }, fetcher),
+      ),
+  },
+  {
+    name: "Infomaniak",
+    run: (fetcher) =>
+      outcomeError(
+        applyInfomaniakRecords(
+          { ...input(), credentials: { token: "mock-infomaniak-token" } },
+          fetcher,
+        ),
+      ),
+  },
+  {
+    name: "IONOS",
+    run: (fetcher) =>
+      outcomeError(
+        applyIonosRecords(
+          {
+            ...input(),
+            credentials: { key: "0123456789abcdef0123456789abcdef.mock-ionos-secret" },
+          },
           fetcher,
         ),
       ),

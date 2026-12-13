@@ -122,6 +122,22 @@ test("open() mounts the widget iframe with the session token and flips isOpen (p
   assert.equal(hook.result().isOpen, true);
 });
 
+test("the locale and theme options reach the widget's iframe URL (T-26865), so the flow speaks the page's language", () => {
+  const hook = renderHook({
+    token: "dd_sess_lang",
+    loadTimeoutMs: 5_000,
+    locale: "de",
+    theme: "dark",
+  });
+  act(() => {
+    hook.result().open();
+  });
+  const src = iframeEl()?.src ?? "";
+  assert.ok(src.includes("&locale=de"), src);
+  assert.ok(src.includes("&theme=dark"), src);
+  assert.equal(iframeEl()?.getAttribute("title"), "Domain verbinden");
+});
+
 test("open() while already open is a no-op — a double-click cannot stack a second modal", () => {
   const hook = renderHook({ token: "dd_sess_dbl", loadTimeoutMs: 5_000 });
   act(() => {

@@ -120,6 +120,9 @@ export type ConnectWriteTier =
   | "dynadot_oauth"
   | "netlify_oauth"
   | "namecheap_oauth"
+  | "gandi_api_key"
+  | "infomaniak_api_key"
+  | "ionos_api_key"
   | "domain_connect"
   | "manual";
 
@@ -150,6 +153,16 @@ export type ConnectWriteTier =
  *   - netlify_oauth: the five types the Netlify adapter (core netlify.ts) posts as
  *     `{type, hostname, value, priority}`. Netlify also takes SRV, CAA and NS,
  *     but they stay guided until the adapter explicitly supports them.
+ *   - gandi_api_key: the five types the Gandi LiveDNS adapter (core gandi.ts)
+ *     writes as `rrset_values` strings. LiveDNS also takes SRV, CAA and NS, but
+ *     they stay guided until the adapter explicitly supports them.
+ *   - infomaniak_api_key: the five types the Infomaniak adapter (core
+ *     infomaniak.ts) creates as `{source, type, target}`. Infomaniak also takes
+ *     SRV, CAA and NS, but they stay guided until the adapter explicitly
+ *     supports them.
+ *   - ionos_api_key: the five types the IONOS adapter (core ionos.ts) creates
+ *     as `{name, type, content, ttl?, prio?}`. IONOS also takes SRV, CAA, NS and
+ *     more, but they stay guided until the adapter explicitly supports them.
  *   - domain_connect: only what a published template contains. Membership is
  *     necessary, not sufficient: recipes.ts must still match a template.
  *   - manual: the user adds the records by hand, so every accepted type.
@@ -164,6 +177,9 @@ export const TIER_WRITABLE_TYPES: Readonly<Record<ConnectWriteTier, readonly Rec
   dynadot_oauth: ["A", "AAAA", "CNAME", "TXT", "MX"],
   netlify_oauth: ["A", "AAAA", "CNAME", "TXT", "MX"],
   namecheap_oauth: ["A", "AAAA", "CNAME", "TXT", "MX"],
+  gandi_api_key: ["A", "AAAA", "CNAME", "TXT", "MX"],
+  infomaniak_api_key: ["A", "AAAA", "CNAME", "TXT", "MX"],
+  ionos_api_key: ["A", "AAAA", "CNAME", "TXT", "MX"],
   domain_connect: DOMAIN_CONNECT_TEMPLATE_TYPES,
   manual: RECORD_TYPES,
 };
@@ -198,6 +214,21 @@ export function isHostingerWritable(type: string): type is RecordType {
 /** True when `type` is writable by the Spaceship API-key connect. */
 export function isSpaceshipWritable(type: string): type is RecordType {
   return tierCanWrite("spaceship_api_key", type);
+}
+
+/** True when `type` is writable by the Gandi LiveDNS token connect (core gandi.ts). */
+export function isGandiWritable(type: string): type is RecordType {
+  return tierCanWrite("gandi_api_key", type);
+}
+
+/** True when `type` is writable by the Infomaniak API-token connect (core infomaniak.ts). */
+export function isInfomaniakWritable(type: string): type is RecordType {
+  return tierCanWrite("infomaniak_api_key", type);
+}
+
+/** True when `type` is writable by the IONOS API-key connect (core ionos.ts). */
+export function isIonosWritable(type: string): type is RecordType {
+  return tierCanWrite("ionos_api_key", type);
 }
 
 /** True when `type` is writable by the OVHcloud consent connect (core ovh.ts). */
@@ -324,7 +355,13 @@ export const DOMAIN_CONNECT_TEMPLATE_TTL = 3600;
  *     would otherwise rewrite the TTL of a set the customer already owns
  *     (hostinger.ts hostingerZoneBody), so an existing set keeps its own.
  *   - `clamped`: the writer moves it to the nearest bound of the provider's
- *     window (Spaceship's documented 60..3600, spaceship.ts).
+ *     window (Spaceship's documented 60..3600, spaceship.ts). Gandi's
+ *     300..2592000 too, but only for a record set the zone does not have yet:
+ *     a value added to an existing LiveDNS set leaves that set's TTL as it is
+ *     (gandi.ts), so `existingSetKeepsItsTtl` says so on the approval.
+ *     Infomaniak's 300..86400 (infomaniak.ts) the same way: it only ever
+ *     creates a record, so one already in the zone keeps its own TTL.
+ *     IONOS's 300..86400 (ionos.ts) the same way, for the same reason.
  *   - `fixed`: the writer sends its own TTL, whatever was requested:
  *     Cloudflare's create CLOUDFLARE_CREATE_TTL, every Domain Connect template
  *     record DOMAIN_CONNECT_TEMPLATE_TTL. An SPF is the exception on both: it
@@ -338,7 +375,7 @@ export const DOMAIN_CONNECT_TEMPLATE_TTL = 3600;
  */
 export type TierTtlRule =
   | { kind: "requested"; existingSetKeepsItsTtl: boolean }
-  | { kind: "clamped"; min: number; max: number }
+  | { kind: "clamped"; min: number; max: number; existingSetKeepsItsTtl: boolean }
   | {
       kind: "fixed";
       ttl: number;
@@ -361,13 +398,26 @@ export const TIER_TTL_RULES: Readonly<Record<ConnectWriteTier, TierTtlRule>> = {
   porkbun_dns_connect: { kind: "requested", existingSetKeepsItsTtl: false },
   digitalocean_oauth: { kind: "requested", existingSetKeepsItsTtl: false },
   hostinger_oauth: { kind: "requested", existingSetKeepsItsTtl: true },
-  spaceship_api_key: { kind: "clamped", min: 60, max: 3600 },
+  spaceship_api_key: { kind: "clamped", min: 60, max: 3600, existingSetKeepsItsTtl: false },
   ovh_consent: { kind: "requested", existingSetKeepsItsTtl: false },
   dynadot_oauth: { kind: "domain_wide", setBy: "Dynadot" },
   netlify_oauth: { kind: "requested", existingSetKeepsItsTtl: false },
   // dns_records_save's `ttl` is 60..3600 (Namecheap MCP Tools Reference), the
   // same window as Spaceship's: a TTL outside it moves to the nearest bound.
-  namecheap_oauth: { kind: "clamped", min: 60, max: 3600 },
+  namecheap_oauth: { kind: "clamped", min: 60, max: 3600, existingSetKeepsItsTtl: false },
+  // LiveDNS `rrset_ttl` is 300..2592000 on every record write (api.gandi.net
+  // /docs/livedns/, "Domain's records"). Sent only when the set is new: adding
+  // a value to an existing set PATCHes `add_rrset_values` with no TTL.
+  gandi_api_key: { kind: "clamped", min: 300, max: 2592000, existingSetKeepsItsTtl: true },
+  // Infomaniak's record `ttl`. TODO(scope): T-26867: 300..86400 is a
+  // conservative window, not a documented one; a live create must confirm
+  // the real bounds before the flag is turned on. Sent only when requested.
+  infomaniak_api_key: { kind: "clamped", min: 300, max: 86400, existingSetKeepsItsTtl: true },
+  // IONOS's record `ttl` (DNS API 1.0.2: "recommended 3600"). TODO(scope):
+  // T-27105: 300..86400 is a conservative window, not a documented one; a live
+  // create must confirm the real bounds before the flag is turned on. Sent
+  // only when requested.
+  ionos_api_key: { kind: "clamped", min: 300, max: 86400, existingSetKeepsItsTtl: true },
   domain_connect: {
     kind: "fixed",
     ttl: DOMAIN_CONNECT_TEMPLATE_TTL,

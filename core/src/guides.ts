@@ -13,6 +13,11 @@
 // reads in the docs and what the flow shows them can never be two copies.
 // Change the copy here, regenerate, commit both.
 
+import { UNKNOWN_DNS_PROVIDER_LABEL } from "./provider-brands.ts";
+
+/** The `provider` of the generic guide: what an unrecognised provider is shown. */
+export const GENERIC_GUIDE_KEY = "unknown";
+
 export interface ProviderGuide {
   provider: string;
   label: string;
@@ -629,8 +634,8 @@ const GUIDES: Record<string, ProviderGuide> = {
 };
 
 const GENERIC: ProviderGuide = {
-  provider: "unknown",
-  label: "your DNS provider",
+  provider: GENERIC_GUIDE_KEY,
+  label: UNKNOWN_DNS_PROVIDER_LABEL,
   hostFormat: "Most providers want the subdomain only; use `@` (or a blank host) for the apex.",
   apexToken: "@",
   steps: [
@@ -714,4 +719,49 @@ export function publicGuideFor(provider: string, domain?: string): PublicProvide
     steps: g.steps,
     ...(g.notes !== undefined && { notes: g.notes }),
   };
+}
+
+/**
+ * The sentences of one guide the end-user connect page says in the reader's
+ * language: `hostFormat`, every step and every note, keyed `s1`, `s2`... in
+ * order (`n1`, `n2`... for notes). Literal `%domain%` stays as written: the page
+ * substitutes the zone after translating, exactly as `guideFor` does.
+ */
+export interface GuideWords {
+  hostFormat: string;
+  steps: Record<string, string>;
+  notes?: Record<string, string>;
+}
+
+/** The catalog key of the step (or note) at `index`, zero-based. */
+export function guideStepKey(index: number): string {
+  return `s${index + 1}`;
+}
+export function guideNoteKey(index: number): string {
+  return `n${index + 1}`;
+}
+
+function wordsOf(guide: ProviderGuide): GuideWords {
+  return {
+    hostFormat: guide.hostFormat,
+    steps: Object.fromEntries(guide.steps.map((step, i) => [guideStepKey(i), step])),
+    ...(guide.notes !== undefined && {
+      notes: Object.fromEntries(guide.notes.map((note, i) => [guideNoteKey(i), note])),
+    }),
+  };
+}
+
+/**
+ * Every guide's sentences in English, keyed by the guide's `provider` (the
+ * generic guide under GENERIC_GUIDE_KEY): THE source of the end-user connect
+ * catalog's `connectGuides` namespace (apps/web/messages/en/connectGuides.json
+ * equals this, pinned by a web test, so the docs pages, the API's `guide` body
+ * and an English connect page still read one copy). Core stays language-free:
+ * it hands out keys and English; apps/web owns the translations.
+ */
+export function guideWordsCatalog(): Record<string, GuideWords> {
+  const catalog: Record<string, GuideWords> = {};
+  for (const guide of Object.values(GUIDES)) catalog[guide.provider] = wordsOf(guide);
+  catalog[GENERIC.provider] = wordsOf(GENERIC);
+  return catalog;
 }

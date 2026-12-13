@@ -49,7 +49,28 @@ export interface CreateSessionInput {
   records: DnsRecord[];
   /** Where the hosted flow offers to send the user back (http/https only). */
   returnUrl?: string;
+  /**
+   * Your own id for the customer this session is for (`cus_123`): 1 to 64 of
+   * letters, digits and `_ . : -`. Echoed as `data.customerRef` in every
+   * webhook about the session and used to group the dashboard's Customers
+   * page. An id, never personal data (no emails or names).
+   */
+  customerRef?: string;
+  /**
+   * The language the hosted connect page speaks to your customer: a BCP 47 tag
+   * such as `"fr"`, `"fr-CA"` or `"pt-BR"` (35 characters max). The page
+   * speaks English, French, Spanish, German and Brazilian Portuguese. It
+   * outranks the customer's browser language (the widget's own `locale`
+   * option and the customer's pick in the page's language menu outrank it).
+   * A tag DoDomain does not know is accepted and stored as English. Leave it
+   * out to follow the customer's browser. The Python SDK takes the same
+   * `locale` on session create.
+   */
+  locale?: string;
 }
+
+/** A language a session can be stored with (pin: core LOCALES). */
+export type SessionLocale = "en" | "es" | "fr" | "de" | "pt-BR";
 
 /** One requested record paired with the name verification will check for it
  * (pin: core zComposedRecord). */
@@ -95,6 +116,10 @@ export interface ConnectSessionSummary {
   records: ComposedDnsRecord[];
   /** Present only when there is something worth saying about the request. */
   warnings?: SessionWarning[];
+  /** Present only when the request sent `locale`: the supported language it
+   * was stored as (`fr-CA` answers `"fr"`, a tag DoDomain does not know
+   * answers `"en"`). */
+  locale?: SessionLocale;
   /** Set on every session a keyless client creates (`new DoDomain({ keyless:
    * true })`), never on a secret-key one: the keyless app's allowance and the
    * link that claims it into an account. */
@@ -409,7 +434,7 @@ export interface CheckDomainResult {
    * one of DoDomain's Domain Connect templates, or a provider whose own one-click
    * integration is enabled (Porkbun, reported at tier 3). `tier: 2` alone only
    * means the provider speaks Domain Connect (IONOS does, and serves none, so
-   * `false`). Fails closed. A session still needs a Pro or Scale plan for it. */
+   * `false`). Fails closed. One-click is included on every plan. */
   oneClickAvailable: boolean;
 }
 

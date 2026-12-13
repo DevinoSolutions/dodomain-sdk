@@ -95,7 +95,24 @@ function queryNames(url: string): string[] {
     .map((pair) => pair.split("=")[0]!);
 }
 
+// GoDaddy's own platform and its reseller platform (settings providerId
+// "secureserver.net", read 2026-12-03) run the same software and get the same siblings.
+const GODADDY_PLATFORM_IDS = ["godaddy.com", "secureserver.net"] as const;
+
 for (const serviceId of TOKEN_TEMPLATES) {
+  for (const platformId of GODADDY_PLATFORM_IDS) {
+    test(`${platformId} gets ${serviceId}-v2 with the value under "verification", signed`, () => {
+      const apply = applyUrlFor(platformId, serviceId);
+      assert.equal(
+        apply.base,
+        `${SYNC}/v2/domainTemplates/providers/dodomain.io/services/${serviceId}-v2/apply`,
+      );
+      assert.equal(queryNames(apply.url).includes("token"), false, apply.url);
+      assert.match(apply.payload, new RegExp(`(^|&)verification=${TOKEN}(&|$)`));
+      assert.equal(verifyQueryString(publicKeyPem, apply.payload, apply.sig!), true);
+    });
+  }
+
   test(`GoDaddy gets ${serviceId}-v2 with the value under "verification", signed`, () => {
     const apply = applyUrlFor("godaddy.com", serviceId);
     assert.equal(
@@ -168,6 +185,20 @@ for (const serviceId of ["custom-subdomain-cname", "email-authentication"]) {
     assert.equal(applyUrlFor("godaddy.com", serviceId).url, direct.url);
   });
 }
+
+test("the reseller platform's providerId is matched the same way", () => {
+  assert.equal(
+    templateServiceIdForDnsProvider(" SecureServer.net ", "domain-verification"),
+    "domain-verification-v2",
+  );
+  assert.equal(
+    templateServiceIdForDnsProvider("notsecureserver.net", "domain-verification"),
+    "domain-verification",
+  );
+  for (const serviceId of ["custom-subdomain-cname", "email-authentication", "dns-records"]) {
+    assert.equal(templateServiceIdForDnsProvider("secureserver.net", serviceId), serviceId);
+  }
+});
 
 test("the GoDaddy match is on its settings providerId, trimmed and case-insensitive", () => {
   assert.equal(

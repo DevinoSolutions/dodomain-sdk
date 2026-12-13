@@ -76,3 +76,77 @@ export function normalizeCaIssuerDomain(value: string): string {
  */
 export const CA_ISSUER_DOMAIN_PATTERN =
   /^(?=.{1,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
+
+/** The catalog sentence of an advisory, for a surface in the reader's language. */
+export type TlsIssuanceAdvisoryMessageKey =
+  | "caaExcludesEveryIssuer"
+  | "caaExcludesIssuer"
+  | "caaRestrictsIssuance"
+  | "staleChallengeDelegated"
+  | "staleChallengeTokens";
+
+/**
+ * An advisory's sentence as a catalog key + ICU params (T-26865): core stays
+ * language-free, the end-user connect pages own the words. `ownerInherited` says
+ * the CAA set was read at a parent of `fqdn`, which the caller words around
+ * `owner` itself ("x.com (inherited by www.x.com)").
+ */
+export interface TlsIssuanceAdvisoryMessage {
+  key: TlsIssuanceAdvisoryMessageKey;
+  params: Record<string, string | number>;
+  ownerInherited: boolean;
+}
+
+// The issuer the integrator configured is in the note only (an advisory row
+// stores no CA of its own), so it is read back from the two sentences
+// tls-issuance-advisories.ts writes; a note that does not match yields null and
+// the caller keeps the English note. Pinned by tls-issuance-advisories.test.ts.
+const EVERY_ISSUER_NOTE = / until it is changed to allow (\S+)\.$/;
+const OTHER_ISSUERS_NOTE = / allows only (.+) to issue certificates\. (\S+) is not on it, /;
+
+/**
+ * The catalog form of an advisory, or null when it has none (the "could not
+ * check" note, whose reason is a resolver code) or its note is not one core
+ * wrote: the caller then shows `note` as it is.
+ */
+export function tlsIssuanceAdvisoryMessage(
+  advisory: TlsIssuanceAdvisory,
+): TlsIssuanceAdvisoryMessage | null {
+  const ownerInherited = advisory.evidenceFqdn !== advisory.fqdn;
+  const base = { owner: advisory.evidenceFqdn, fqdn: advisory.fqdn };
+  switch (advisory.code) {
+    case "caa_restricts_issuance":
+      return { key: "caaRestrictsIssuance", params: base, ownerInherited };
+    case "caa_excludes_issuer": {
+      const none = EVERY_ISSUER_NOTE.exec(advisory.note);
+      if (none?.[1] !== undefined)
+        return {
+          key: "caaExcludesEveryIssuer",
+          params: { ...base, issuer: none[1] },
+          ownerInherited,
+        };
+      const others = OTHER_ISSUERS_NOTE.exec(advisory.note);
+      if (others?.[1] !== undefined && others[2] !== undefined)
+        return {
+          key: "caaExcludesIssuer",
+          params: { ...base, allowed: others[1], issuer: others[2] },
+          ownerInherited,
+        };
+      return null;
+    }
+    case "stale_acme_challenge":
+      if (advisory.evidence.length > 0 && advisory.evidence.every((e) => e.startsWith("CNAME ")))
+        return {
+          key: "staleChallengeDelegated",
+          params: { name: advisory.evidenceFqdn },
+          ownerInherited: false,
+        };
+      return {
+        key: "staleChallengeTokens",
+        params: { name: advisory.evidenceFqdn, count: advisory.evidence.length },
+        ownerInherited: false,
+      };
+    case "tls_issuance_unchecked":
+      return null;
+  }
+}

@@ -58,10 +58,13 @@
 // `instrumentation-client.ts` — `import "@dodomain/core/zod-runtime"` — which
 // Next requires before hydration, i.e. before any page or layout module can
 // build a schema. zod-runtime.test.ts pins that import in all three apps.
-import { config, z } from "zod";
+//
+// The switch itself lives in ./zod-jitless.ts (imported first, below), so an
+// app that ships no core schema on a page can turn the probe off without
+// shipping all of zod with it: apps/landing's instrumentation-client imports
+// that file alone.
+import "./zod-jitless.ts";
 
-if (typeof window !== "undefined") {
-  config({ jitless: true });
-}
+import { z } from "zod";
 
 export { z };

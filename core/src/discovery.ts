@@ -202,17 +202,17 @@ export async function discover(domain: string, deps: DiscoveryDeps = {}): Promis
  * sent the `dns-records` file by hand on 2026-10-28, so a 404 today is not a
  * guarantee for tomorrow; this table is.
  *
- * TODO(scope): GoDaddy's reseller platform (domainconnect.api.secureserver.net)
- * serves the same five templates but publishes its own settings `providerId`,
- * which we have not read (no reseller-hosted zone to query). Add it here once
- * known; until then a reseller zone is protected only by its 404 for
- * `dns-records`.
+ * GoDaddy's reseller platform (domainconnect.api.secureserver.net) serves the
+ * same templates and publishes the settings `providerId` "secureserver.net"
+ * (read 2026-12-03), so it carries the same refusal. No apply is proven there
+ * (we own no reseller-hosted zone).
  * scripts/check-template-variant-bans.sh (rule C) keeps production code from
  * calling `isTemplateSupported` directly and skipping this table (the gap the
  * PR #694 review named).
  */
 const TEMPLATES_REFUSED_BY_DNS_PROVIDER: Readonly<Record<string, ReadonlySet<string>>> = {
   "godaddy.com": new Set(["dns-records"]),
+  "secureserver.net": new Set(["dns-records"]),
 };
 
 /**

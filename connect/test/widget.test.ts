@@ -82,6 +82,34 @@ test("no theme option ⇒ no theme param and the light pre-paint (back-compat)",
   handle.close();
 });
 
+test("locale option rides the iframe URL, names the frame in that language and travels to the full-page fallback (T-26865)", () => {
+  let hostedUrl = "";
+  const handle = showDoDomain({
+    token: "t1",
+    loadTimeoutMs: 5_000,
+    locale: "fr-CA",
+    onError: (e) => {
+      hostedUrl = e.hostedUrl;
+    },
+  });
+  const iframe = iframeEl();
+  assert.ok(iframe?.src.includes("embed=1"));
+  assert.ok(iframe?.src.includes("&locale=fr-CA"));
+  assert.equal(iframe?.getAttribute("title"), "Connecter votre domaine");
+  // The fallback URL carries the language but none of the embed params.
+  iframe?.dispatchEvent(new Event("error"));
+  assert.equal(hostedUrl, `${HOSTED_ORIGIN}/connect/t1?locale=fr-CA`);
+  handle.close();
+});
+
+test("no locale option ⇒ no locale param and the English frame name (back-compat)", () => {
+  const handle = showDoDomain({ token: "t1", loadTimeoutMs: 5_000, locale: "  " });
+  const iframe = iframeEl();
+  assert.ok(!iframe?.src.includes("locale="));
+  assert.equal(iframe?.getAttribute("title"), "Connect your domain");
+  handle.close();
+});
+
 test("frame pins content-box sizing so a host border-box reset cannot shave the reported height into a scrollbar", () => {
   const handle = showDoDomain({ token: "t1", loadTimeoutMs: 5_000 });
   assert.equal(iframeEl()?.style.boxSizing, "content-box");

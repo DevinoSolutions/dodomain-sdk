@@ -11,6 +11,7 @@
 
 import { discover, type DiscoveryResult } from "./discovery.ts";
 import type { DomainConnectProviderSettings } from "./domain-connect-types.ts";
+import { domainConnectProviderLabel, UNKNOWN_DNS_PROVIDER_LABEL } from "./provider-brands.ts";
 import { nearestZoneCut, type ZoneWalkDeps } from "./zone-walk.ts";
 
 export type Tier = 1 | 2 | 3;
@@ -173,6 +174,16 @@ const NS_MAP: Array<
   // dnsNN.ovh.ca + nsNN.ovh.ca (oc.mrneon.online, resolved live 2026-11-03).
   { re: /\bovh\.(?:net|ca)$/i, provider: "ovh", label: "OVHcloud", method: "guided" },
   { re: /\bgandi\.net$/i, provider: "gandi", label: "Gandi", method: "guided" },
+  // Infomaniak's customer zones sit on ns11/ns12.infomaniak.ch (resolved live
+  // 2026-12-12 for swisstransfer.com); its own zones on ns1/ns2.infomaniak.ch.
+  // Guided here; web's own-api-one-click table layers on the token connect
+  // (T-26867), which stays dark behind its flag.
+  {
+    re: /\.infomaniak\.(?:ch|com)$/i,
+    provider: "infomaniak",
+    label: "Infomaniak",
+    method: "guided",
+  },
   { re: /\brzone\.de$/i, provider: "strato", label: "STRATO", method: "guided" },
   { re: /\bbluehost\.com$/i, provider: "bluehost", label: "Bluehost", method: "guided" },
   { re: /\bhostgator\.com$/i, provider: "hostgator", label: "HostGator", method: "guided" },
@@ -383,7 +394,8 @@ export async function detectProvider(
   if (dc) {
     return {
       provider: dc.providerId,
-      label: dc.providerName,
+      // The provider's BRAND, never its legal name (provider-brands.ts).
+      label: dcSettings ? domainConnectProviderLabel(dcSettings) : dc.providerName,
       method: "domain-connect",
       tier: 2,
       confidence: "medium",
@@ -397,7 +409,7 @@ export async function detectProvider(
   // Unknown → guided manual (universal fallback).
   return {
     provider: "unknown",
-    label: "your DNS provider",
+    label: UNKNOWN_DNS_PROVIDER_LABEL,
     method: "guided",
     tier: 3,
     confidence: "low",

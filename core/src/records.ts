@@ -16,6 +16,7 @@ import {
   TIER_TTL_RULES,
   valueIsHostname,
   writtenTtl,
+  type CaaTag,
   type ConnectWriteTier,
   type RecordParameterField,
   type RecordParameterKey,
@@ -290,6 +291,75 @@ export interface RecordDisplayField {
   value: string;
   note: string | null;
   setBy: string | null;
+  /** The same row as catalog keys, for a surface that speaks the reader's
+   * language (the end-user connect page, T-26865). The strings above stay the
+   * English. */
+  words: RecordDisplayWords;
+}
+
+/** A row's label as a catalog key: the field's own name, `target` for an SRV value. */
+export type RecordFieldLabelKey =
+  "type" | "name" | "value" | "target" | "priority" | "ttl" | "weight" | "port" | "flags" | "tag";
+
+/** The plain-language notes core writes beside a value. */
+export type RecordFieldNoteKey =
+  | "caaIssue"
+  | "caaIssuewild"
+  | "caaIodef"
+  | "issuerCritical"
+  | "ttlDomainWide"
+  | "spfMerges"
+  | "seconds"
+  | "secondsSpfMerged"
+  | "secondsExistingSet";
+
+/**
+ * Which words a row says, as keys and ICU params, never sentences: core stays
+ * language-free (the "core config → function arguments" rule) and the caller
+ * owns the catalog. `value` is set only where the value itself is words
+ * ("Unchanged", "Not sent"); `setBy` only where who chose it is a phrase, not a
+ * brand ("the template", "your provider"). Brands and numbers stay as they are.
+ */
+export interface RecordDisplayWords {
+  label: RecordFieldLabelKey;
+  value: "ttlUnchanged" | "ttlNotSent" | null;
+  note: { key: RecordFieldNoteKey; params?: { type: string } } | null;
+  setBy: "theTemplate" | "yourProvider" | null;
+}
+
+const LABEL_KEYS: Readonly<Record<string, RecordFieldLabelKey>> = {
+  Type: "type",
+  Name: "name",
+  Value: "value",
+  Target: "target",
+  Priority: "priority",
+  TTL: "ttl",
+  Weight: "weight",
+  Port: "port",
+  Flags: "flags",
+  Tag: "tag",
+};
+
+function labelKeyOf(label: string): RecordFieldLabelKey {
+  const key = LABEL_KEYS[label];
+  if (key === undefined) throw new Error(`record field label without a catalog key: ${label}`);
+  return key;
+}
+
+const CAA_TAG_NOTE_KEYS: Readonly<Record<CaaTag, RecordFieldNoteKey>> = {
+  issue: "caaIssue",
+  issuewild: "caaIssuewild",
+  iodef: "caaIodef",
+};
+
+function setByWord(setBy: string | null): RecordDisplayWords["setBy"] {
+  if (setBy === "the template") return "theTemplate";
+  if (setBy === "your provider") return "yourProvider";
+  return null;
+}
+
+function plainWords(label: string): RecordDisplayWords {
+  return { label: labelKeyOf(label), value: null, note: null, setBy: null };
 }
 
 /** The label of every field of the record shape. `satisfies` over EVERY key of
@@ -318,11 +388,17 @@ type UnshownRecordField = Exclude<
 const EVERY_RECORD_FIELD_IS_SHOWN: [UnshownRecordField] extends [never] ? true : never = true;
 void EVERY_RECORD_FIELD_IS_SHOWN;
 
-function parameterNote(record: SessionRecord, key: RecordParameterKey): string | null {
+function parameterNote(
+  record: SessionRecord,
+  key: RecordParameterKey,
+): { text: string; key: RecordFieldNoteKey } | null {
   if (record.type !== "CAA") return null;
-  if (key === "tag" && record.tag !== undefined) return CAA_TAG_MEANINGS[record.tag];
+  if (key === "tag" && record.tag !== undefined)
+    return { text: CAA_TAG_MEANINGS[record.tag], key: CAA_TAG_NOTE_KEYS[record.tag] };
   if (key === "flags" && record.flags !== undefined) {
-    return (record.flags & CAA_ISSUER_CRITICAL_FLAG) === 0 ? null : "issuer critical";
+    return (record.flags & CAA_ISSUER_CRITICAL_FLAG) === 0
+      ? null
+      : { text: "issuer critical", key: "issuerCritical" };
   }
   return null;
 }
@@ -344,25 +420,35 @@ export function recordDisplayFields(
   tier: ConnectWriteTier,
 ): RecordDisplayField[] {
   const rows: RecordDisplayField[] = [
-    { key: "type", label: RECORD_FIELD_LABELS.type, value: record.type, note: null, setBy: null },
+    {
+      key: "type",
+      label: RECORD_FIELD_LABELS.type,
+      value: record.type,
+      note: null,
+      setBy: null,
+      words: plainWords(RECORD_FIELD_LABELS.type),
+    },
     {
       key: "host",
       label: RECORD_FIELD_LABELS.host,
       value: fqdnFor(record.host, domain),
       note: null,
       setBy: null,
+      words: plainWords(RECORD_FIELD_LABELS.host),
     },
   ];
   const fields: readonly RecordParameterField[] = RECORD_PARAMETER_FIELDS[record.type];
   for (const field of fields) {
     const raw = record[field.key];
     if (raw === undefined) continue;
+    const note = parameterNote(record, field.key);
     rows.push({
       key: field.key,
       label: field.label,
       value: String(raw),
-      note: parameterNote(record, field.key),
+      note: note?.text ?? null,
       setBy: null,
+      words: { ...plainWords(field.label), note: note === null ? null : { key: note.key } },
     });
   }
   const ttl = ttlRow(record, tier);
@@ -375,33 +461,63 @@ export function recordDisplayFields(
  * requested TTL and none was requested. */
 function ttlRow(record: SessionRecord, tier: ConnectWriteTier): RecordDisplayField | null {
   const rule = TIER_TTL_RULES[tier];
-  const row = (value: string, note: string, setBy: string | null): RecordDisplayField => ({
+  type Note = { text: string; key: RecordFieldNoteKey; params?: { type: string } };
+  const row = (
+    value: { text: string; key: RecordDisplayWords["value"] },
+    note: Note,
+    setBy: string | null,
+  ): RecordDisplayField => ({
     key: "ttl",
     label: RECORD_FIELD_LABELS.ttl,
-    value,
-    note,
+    value: value.text,
+    note: note.text,
     setBy,
+    words: {
+      label: labelKeyOf(RECORD_FIELD_LABELS.ttl),
+      value: value.key,
+      note: note.params === undefined ? { key: note.key } : { key: note.key, params: note.params },
+      setBy: setByWord(setBy),
+    },
   });
+  const seconds: Note = { text: "seconds", key: "seconds" };
   // Words, not a number, where no number can be named: the panel renders a
   // TTL value that is not digits as text (one-click-confirm-panel.ts).
   if (rule.kind === "domain_wide")
-    return row("Unchanged", "one TTL for the whole domain", rule.setBy);
+    return row(
+      { text: "Unchanged", key: "ttlUnchanged" },
+      { text: "one TTL for the whole domain", key: "ttlDomainWide" },
+      rule.setBy,
+    );
   const spf = record.type === "TXT" && emailPolicyKindOf(record.value) === "spf";
   if (rule.kind === "fixed" && spf && rule.spf === "provider")
-    return row("Not sent", "the SPF merges into the zone's SPF record", "your provider");
+    return row(
+      { text: "Not sent", key: "ttlNotSent" },
+      { text: "the SPF merges into the zone's SPF record", key: "spfMerges" },
+      "your provider",
+    );
   const ttl = writtenTtl(tier, record.ttl);
   if (ttl === null) return null;
+  const number = { text: String(ttl), key: null };
   if (rule.kind === "fixed")
     return row(
-      String(ttl),
-      spf ? "seconds (an SPF merged into an existing one keeps its own)" : "seconds",
+      number,
+      spf
+        ? {
+            text: "seconds (an SPF merged into an existing one keeps its own)",
+            key: "secondsSpfMerged",
+          }
+        : seconds,
       rule.setBy,
     );
   return row(
-    String(ttl),
-    rule.kind === "requested" && rule.existingSetKeepsItsTtl
-      ? `seconds (a name that already has ${record.type} records keeps its own)`
-      : "seconds",
+    number,
+    (rule.kind === "requested" || rule.kind === "clamped") && rule.existingSetKeepsItsTtl
+      ? {
+          text: `seconds (a name that already has ${record.type} records keeps its own)`,
+          key: "secondsExistingSet",
+          params: { type: record.type },
+        }
+      : seconds,
     null,
   );
 }

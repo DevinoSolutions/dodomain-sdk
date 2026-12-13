@@ -37,12 +37,13 @@ export * from "./preflight-copy.ts";
 // The nightly provider-watch snapshot shape (also "@dodomain/core/provider-watch").
 export * from "./provider-watch.ts";
 export * from "./detect.ts";
+export * from "./provider-brands.ts";
 // The ONE apex/eTLD+1 util (F-011). check-apex-bans.sh guards re-DECLARATIONS,
 // not this re-export. NOTE: "which zone owns these records" is NOT this — it is
 // `nearestZoneCut` below, which merely FLOORS at the apex. Reaching for apexOf
 // to pick nameservers, a discovery target, or a template's zone is the bug
 // fixed three times over in 2026-08 (detect, the apply pre-flight, verify).
-export { apexOf, isNsAtZoneApex } from "./apex.ts";
+export { apexOf, isNsAtZoneApex, isRootDomain } from "./apex.ts";
 // Which zone OWNS a host's records (the nearest delegation cut, floored at the
 // apex). Exported because apps/web must know the zone BEFORE it discovers on
 // it — the pre-flight recipe gate runs in between (zone-walk.ts's header).

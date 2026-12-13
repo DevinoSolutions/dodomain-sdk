@@ -32,6 +32,8 @@ import {
   ORIGIN_PARAM,
   POPUP_HANDOFF_CHANNEL_PREFIX,
   THEME_PARAM,
+  LOCALE_PARAM,
+  LANG_PARAM,
   popupHandoffChannelName,
   type DoDomainMessage,
 } from "./message-types.ts";
@@ -43,6 +45,8 @@ export {
   ORIGIN_PARAM,
   POPUP_HANDOFF_CHANNEL_PREFIX,
   THEME_PARAM,
+  LOCALE_PARAM,
+  LANG_PARAM,
   popupHandoffChannelName,
   type DoDomainMessage,
 };

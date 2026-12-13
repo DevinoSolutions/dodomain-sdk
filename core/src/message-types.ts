@@ -95,6 +95,14 @@ export const ORIGIN_PARAM = "origin";
 // own toggle in embed mode and adopts this value instead. Only "light" and
 // "dark" are honored; anything else falls back to the flow's own resolution.
 export const THEME_PARAM = "theme";
+// Host-app language handoff (T-26865): the widget's `locale` option, a BCP 47
+// tag the hosted flow reads like the session's own `locale` (it outranks it,
+// being the integrator's choice for this one embed); a tag the flow has no
+// words for falls through to the session, the browser, then English.
+export const LOCALE_PARAM = "locale";
+// The end user's own pick in the connect page's language switcher (T-26865):
+// set on the page's URL by the switcher, it outranks every other source.
+export const LANG_PARAM = "lang";
 
 // Hand-written (not `z.infer<typeof zDoDomainMessage>`, unlike before the
 // split — that schema now lives in messages.ts, which imports zod, and this

@@ -33,6 +33,7 @@ import {
   EMBED_PARAM,
   EMBED_VALUE,
   MESSAGE_TYPES,
+  LOCALE_PARAM,
   ORIGIN_PARAM,
   THEME_PARAM,
   type DoDomainMessage,
@@ -76,6 +77,30 @@ export interface ShowDoDomainOptions {
    * its own theme (prefers-color-scheme / its visitor preference).
    */
   theme?: "light" | "dark";
+  /**
+   * The language the hosted flow speaks to your end user, a BCP 47 tag
+   * ("fr", "fr-CA", "de", "es", "pt-BR"...). Same vocabulary and normalization
+   * as `locale` on POST /api/v1/sessions; it outranks the session's own for
+   * this embed (pass your page's current language). A tag the flow has no
+   * words for falls back to the session's locale, then the browser's, then
+   * English. The end user can still pick another language in the flow.
+   * Omitted ⇒ the session's locale, then the browser's.
+   */
+  locale?: string;
+}
+
+/** The iframe's accessible name in the languages the flow speaks, by
+ * language subtag; anything else reads English. Kept terse: the widget's
+ * bundle budget (size-limit) is measured in bytes. */
+const FRAME_TITLES: Readonly<Record<string, string>> = {
+  fr: "Connecter votre domaine",
+  es: "Conectar tu dominio",
+  de: "Domain verbinden",
+  pt: "Conectar seu domínio",
+};
+
+function frameTitle(locale = ""): string {
+  return FRAME_TITLES[locale.toLowerCase().split(/[-_]/)[0]!] ?? "Connect your domain";
 }
 
 /**
@@ -162,8 +187,11 @@ export function showDoDomain(opts: ShowDoDomainOptions): DoDomainHandle {
   // when the embed can't mount (2026-08-17). Deliberately WITHOUT the embed/
   // origin/theme params the iframe carries: those put the flow in embedded
   // mode (no page chrome, postMessage close), which is wrong for a top-level
-  // navigation.
-  const hostedUrl = `${base}/connect/${encodeURIComponent(opts.token)}`;
+  // navigation. The language choice is not embed chrome, so it travels.
+  const locale = opts.locale?.trim() || undefined;
+  const localeQuery = locale ? `${LOCALE_PARAM}=${encodeURIComponent(locale)}` : "";
+  const flowUrl = `${base}/connect/${encodeURIComponent(opts.token)}`;
+  const hostedUrl = localeQuery ? `${flowUrl}?${localeQuery}` : flowUrl;
 
   const backdrop = document.createElement("div");
   backdrop.setAttribute("data-dodomain", "backdrop");
@@ -185,11 +213,14 @@ export function showDoDomain(opts: ShowDoDomainOptions): DoDomainHandle {
   // see connect-flow.tsx for the producer side of this handshake. The theme
   // param (2026-08-04 embed polish) hands the HOST page's theme to the flow
   // so the sheet matches the page around it.
+  // The locale param (T-26865) hands the integrator's language choice over the
+  // same way.
   frame.src =
-    hostedUrl +
+    flowUrl +
     `?${EMBED_PARAM}=${EMBED_VALUE}&${ORIGIN_PARAM}=${encodeURIComponent(window.location.origin)}` +
-    (opts.theme ? `&${THEME_PARAM}=${opts.theme}` : "");
-  frame.setAttribute("title", "Connect your domain");
+    (opts.theme ? `&${THEME_PARAM}=${opts.theme}` : "") +
+    (localeQuery ? `&${localeQuery}` : "");
+  frame.setAttribute("title", frameTitle(locale));
   // Graphite & Pine card: surface-1 + 1px hairline, card radius 14px,
   // level-3 (modal) graphite shadow. The background pre-paints the hosted
   // flow's canvas IN THE HANDED-OVER THEME, so a slow load never flashes the

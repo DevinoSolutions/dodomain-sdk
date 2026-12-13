@@ -4,7 +4,8 @@
   "private": true,
   "type": "module",
   "sideEffects": [
-    "./src/zod-runtime.ts"
+    "./src/zod-runtime.ts",
+    "./src/zod-jitless.ts"
   ],
   "exports": {
     ".": "./src/index.ts",
@@ -18,6 +19,9 @@
     "./netlify": "./src/netlify.ts",
     "./porkbun": "./src/porkbun.ts",
     "./spaceship": "./src/spaceship.ts",
+    "./gandi": "./src/gandi.ts",
+    "./infomaniak": "./src/infomaniak.ts",
+    "./ionos": "./src/ionos.ts",
     "./records": "./src/records.ts",
     "./domain-connect-templates": "./src/domain-connect-templates.ts",
     "./domain-connect-errors": "./src/domain-connect-errors.ts",
@@ -25,19 +29,24 @@
     "./webhook": "./src/webhook.ts",
     "./schemas": "./src/schemas.ts",
     "./keyless-proof": "./src/keyless-proof.ts",
+    "./locales": "./src/locales.ts",
     "./messages": "./src/messages.ts",
     "./message-types": "./src/message-types.ts",
     "./team-grant": "./src/team-grant.ts",
     "./origin": "./src/origin.ts",
+    "./apex": "./src/apex.ts",
     "./sandbox": "./src/sandbox.ts",
     "./branding": "./src/branding.ts",
     "./preflight-copy": "./src/preflight-copy.ts",
     "./one-click": "./src/one-click.ts",
     "./spf-types": "./src/spf-types.ts",
     "./provider-slug": "./src/provider-slug.ts",
+    "./provider-brands": "./src/provider-brands.ts",
+    "./tls-issuance-advisory-types": "./src/tls-issuance-advisory-types.ts",
     "./provider-watch": "./src/provider-watch.ts",
     "./cdn-proxy-ranges": "./src/cdn-proxy-ranges.ts",
-    "./zod-runtime": "./src/zod-runtime.ts"
+    "./zod-runtime": "./src/zod-runtime.ts",
+    "./zod-jitless": "./src/zod-jitless.ts"
   },
   "scripts": {
     "test": "node --experimental-strip-types --test test/*.test.ts",

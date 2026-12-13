@@ -33,3 +33,13 @@ test("apexOf: an unrecognised single-label host — falls back to the input", ()
 test("apexOf: case-insensitive and trailing-dot-insensitive", () => {
   assert.equal(apexOf("EXAMPLE.COM."), "example.com");
 });
+
+test("isRootDomain: the registrable domain itself is a root, any name under it is not", async () => {
+  const { isRootDomain } = await import("../src/apex.ts");
+  assert.equal(isRootDomain("acme.com"), true);
+  assert.equal(isRootDomain("ACME.com."), true);
+  assert.equal(isRootDomain("customer.co.uk"), true);
+  assert.equal(isRootDomain("app.acme.com"), false);
+  assert.equal(isRootDomain("status.customer.co.uk"), false);
+  assert.equal(isRootDomain("www.acme.com"), false);
+});

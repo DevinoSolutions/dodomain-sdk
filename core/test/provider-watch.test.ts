@@ -9,7 +9,11 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 
-import { DOMAIN_CONNECT_TEMPLATES, PREPARED_SERVICE_IDS } from "../src/domain-connect-templates.ts";
+import {
+  COVERAGE_EXCLUDED_SERVICE_IDS,
+  DOMAIN_CONNECT_TEMPLATES,
+  EXTRA_SERVICE_IDS,
+} from "../src/domain-connect-templates.ts";
 import { zProviderWatchSnapshot } from "../src/provider-watch.ts";
 
 const SNAPSHOT_PATH = join(
@@ -42,9 +46,14 @@ test("the committed provider-watch snapshot parses with zProviderWatchSnapshot",
   assert.deepEqual(
     [...snapshot.ourTemplates.serviceIds].sort(),
     DOMAIN_CONNECT_TEMPLATES.map((template) => template.serviceId)
-      .filter((serviceId) => !PREPARED_SERVICE_IDS.has(serviceId))
+      .filter((serviceId) => !COVERAGE_EXCLUDED_SERVICE_IDS.has(serviceId))
       .sort(),
   );
+  // The extras ride apart (never columns, never in a verdict). Snapshots from
+  // before 2026-12-12 do not carry the key; once written it must match core.
+  if (snapshot.ourTemplates.extraServiceIds !== undefined) {
+    assert.deepEqual(snapshot.ourTemplates.extraServiceIds, [...EXTRA_SERVICE_IDS]);
+  }
   for (const provider of snapshot.providers) {
     for (const serviceId of snapshot.ourTemplates.serviceIds) {
       assert.ok(provider.templates[serviceId], `${provider.name} has no entry for ${serviceId}`);

@@ -1,6 +1,6 @@
 {
   "name": "@dodomain/connect",
-  "version": "0.3.2",
+  "version": "0.4.0",
   "description": "Custom domains for SaaS — the official DoDomain browser widget: opens the hosted connect flow (Cloudflare one-click, Domain Connect, guided DNS) in a modal iframe and relays its lifecycle events.",
   "license": "MIT",
   "author": "Devino Solutions Inc",

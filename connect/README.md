@@ -65,9 +65,25 @@ const handle = showDoDomain({
 | `onClose`       | `(detail: DoDomainCloseDetail) => void` | Fires when the modal is dismissed (backdrop click, in-flow close, `handle.close()`), with the session's last-known state — see below. A zero-arg `() => …` handler written against an older version keeps working. |
 | `onError`       | `(detail: DoDomainWidgetError) => void` | Fires when the flow fails to load or reports a session error — see below. Absent by default (previously: silent).                                                                                                  |
 | `loadTimeoutMs` | `number`                                | How long to wait for the hosted flow's load handshake before treating the embed as failed. Default `15000`.                                                                                                        |
+| `locale`        | `string`                                | The language the flow speaks to your end user, a BCP 47 tag (`"fr"`, `"fr-CA"`, `"de"`, `"es"`, `"pt-BR"`). See [Language](#language).                                                                             |
 
 Returns a handle with `close()`. Messages from the iframe are **origin-checked** against
 `baseUrl`, so only the hosted flow can trigger callbacks. Must run in a browser.
+
+### Language
+
+The hosted flow speaks English, French, Spanish, German and Brazilian Portuguese. Pass your page's
+current language as `locale` and the flow opens in it:
+
+```ts
+showDoDomain({ token, locale: document.documentElement.lang || navigator.language });
+```
+
+The flow picks its language in this order: the end user's own pick in its language menu, your
+`locale`, the session's `locale` (set on `POST /api/v1/sessions`), the end user's browser, then
+English. A region tag reads as its language (`fr-CA` is French, any Portuguese is `pt-BR`), and a
+language the flow does not speak yet falls through to the next source, never an error. The
+iframe's accessible title follows the same language.
 
 ### `onError` — `DoDomainWidgetError`
 
@@ -145,7 +161,8 @@ showDoDomain({
 ```
 
 `hostedUrl` deliberately omits the `embed`/`origin`/`theme` query params the iframe carries:
-those put the flow into embedded mode, which is wrong for a top-level navigation. Pass
+those put the flow into embedded mode, which is wrong for a top-level navigation. Your `locale`
+does travel with it. Pass
 `returnUrl` when you mint the session so the user lands back in your app afterwards.
 
 See [`src/index.ts`](src/index.ts) for the implementation.

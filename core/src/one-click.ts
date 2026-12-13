@@ -22,13 +22,16 @@
 // One runtime import, the template registry, which itself has none beyond
 // erased types — so the browser bundles that render the preflight can ship it.
 
-import { PREPARED_SERVICE_IDS } from "./domain-connect-templates.ts";
+import { COVERAGE_EXCLUDED_SERVICE_IDS } from "./domain-connect-templates.ts";
 import type { Tier } from "./detect.ts";
 import type { TemplateProbeOutcome } from "./schemas.ts";
 
 /**
  * How much of DoDomain's template set the provider was found to serve. A
- * `prepared` template (submitted nowhere yet, so served nowhere) is left out.
+ * `prepared` template (submitted nowhere yet, so served nowhere) and an `extra`
+ * one (served by some providers, an optional addition) are left out
+ * (`COVERAGE_EXCLUDED_SERVICE_IDS`), so a provider serving every core template
+ * reads "all" whether or not it serves an extra.
  *
  *   "all"         — every template was probed and every one is served.
  *   "some"        — at least one template is served (the others answered 404
@@ -45,7 +48,7 @@ export function templateOneClickCoverage(
   templates: Record<string, TemplateProbeOutcome>,
 ): TemplateOneClickCoverage {
   const outcomes = Object.entries(templates)
-    .filter(([serviceId]) => !PREPARED_SERVICE_IDS.has(serviceId))
+    .filter(([serviceId]) => !COVERAGE_EXCLUDED_SERVICE_IDS.has(serviceId))
     .map(([, outcome]) => outcome);
   const probed = outcomes.filter((outcome) => outcome.probed);
   if (probed.length === 0) return "unconfirmed";
@@ -65,7 +68,7 @@ export function templateOneClickCoverage(
  * setup", which always works.
  *
  * Provider-level only. A session also needs a plan that includes one-click
- * (`packages/plans` `oneClickConnect`); a tier-2 setup needs its records to
+ * (`packages/plans` `oneClickConnect`, true on every plan today); a tier-2 setup needs its records to
  * fill one of the templates the provider serves; an own-API setup still has
  * that integration's record-level limits (Porkbun's 25-record cap and type
  * matrix, core porkbun.ts `porkbunOneClickBlocker`).

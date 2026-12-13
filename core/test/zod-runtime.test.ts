@@ -46,17 +46,22 @@ test("every Next app that ships zod to the browser switches its eval probe off f
   // apps/docs is not listed: since 2026-11-21 it ships NO zod to the browser
   // (the test below), so there is no probe to switch off, and importing
   // zod-runtime there would itself put all of zod back on every docs page.
-  const clients = [
-    "apps/web/src/instrumentation-client.ts",
-    "apps/landing/src/instrumentation-client.ts",
+  // apps/landing imports the switch ALONE (zod-jitless): zod-runtime also
+  // carries core's `z`, i.e. all of classic zod, and importing it from the
+  // landing's instrumentation-client shipped ~66 KB of compressed zod to every
+  // landing page, /privacy included (measured 2026-12-10). Either subpath sets
+  // the same page-wide config; both are listed in `sideEffects`.
+  const clients: [string, string][] = [
+    ["apps/web/src/instrumentation-client.ts", "@dodomain/core/zod-runtime"],
+    ["apps/landing/src/instrumentation-client.ts", "@dodomain/core/zod-jitless"],
   ];
-  for (const relative of clients) {
+  for (const [relative, specifier] of clients) {
     const source = readFileSync(join(repoRoot, relative), "utf8");
     const firstImport = /^import\s[^;]*;/m.exec(source)?.[0];
     assert.equal(
       firstImport,
-      'import "@dodomain/core/zod-runtime";',
-      `${relative} must open with \`import "@dodomain/core/zod-runtime";\` before any other import (got ${JSON.stringify(firstImport)}). ` +
+      `import "${specifier}";`,
+      `${relative} must open with \`import "${specifier}";\` before any other import (got ${JSON.stringify(firstImport)}). ` +
         "Anything that imports first can build a zod schema before jitless is set, and the CSP logs zod's eval probe again (DODOMAIN-WEB-K).",
     );
   }
@@ -67,6 +72,40 @@ test("every Next app that ships zod to the browser switches its eval probe off f
     manifest.exports?.["./zod-runtime"],
     "./src/zod-runtime.ts",
     'packages/core must export "./zod-runtime" as the side-effect-listed file',
+  );
+  assert.equal(
+    manifest.exports?.["./zod-jitless"],
+    "./src/zod-jitless.ts",
+    'packages/core must export "./zod-jitless" as the side-effect-listed file',
+  );
+});
+
+test("the jitless switch is a side effect the bundler keeps, and it pulls in no zod schema library", () => {
+  // zod-jitless.ts is the landing's whole instrumentation-client. Two ways it
+  // can quietly stop working: the bundler drops its body (not listed in
+  // `sideEffects`, the 2026-09-22 failure above), or it grows an import of the
+  // classic "zod" namespace and every landing page ships all of zod again
+  // (66 KB compressed, the 2026-12-10 measurement). zod-runtime must still
+  // import it, so core's own schemas keep the switch too.
+  const manifest = JSON.parse(readFileSync(join(PACKAGE_ROOT, "package.json"), "utf8")) as {
+    sideEffects?: unknown;
+  };
+  assert.ok(
+    Array.isArray(manifest.sideEffects) && manifest.sideEffects.includes("./src/zod-jitless.ts"),
+    'packages/core/package.json "sideEffects" must list "./src/zod-jitless.ts", or the bundler may drop the config() call',
+  );
+  const jitless = readFileSync(join(SRC, "zod-jitless.ts"), "utf8");
+  const specifiers = [...jitless.matchAll(/^import\s[^;]*?["']([^"']+)["'];/gm)].map((m) => m[1]);
+  assert.deepEqual(
+    specifiers,
+    ["zod/v4/core"],
+    "zod-jitless.ts may import only zod/v4/core (config), never the zod schema library",
+  );
+  const runtime = readFileSync(join(SRC, "zod-runtime.ts"), "utf8");
+  assert.match(
+    runtime,
+    /^import "\.\/zod-jitless\.ts";/m,
+    "zod-runtime.ts must import ./zod-jitless.ts so core's schemas keep the switch",
   );
 });
 

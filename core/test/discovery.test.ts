@@ -123,6 +123,9 @@ test("GoDaddy refused dns-records in writing: never served there, whatever its e
   // onboarded, the catch-all `dns-records` refused.
   assert.equal(dnsProviderRefusesTemplate("godaddy.com", "dns-records"), true);
   assert.equal(dnsProviderRefusesTemplate(" GoDaddy.com ", "dns-records"), true);
+  // Its reseller platform (settings providerId "secureserver.net", 2026-12-03) too.
+  assert.equal(dnsProviderRefusesTemplate("secureserver.net", "dns-records"), true);
+  assert.equal(dnsProviderRefusesTemplate("secureserver.net", "domain-verification"), false);
   for (const serviceId of [
     "custom-subdomain-cname",
     "domain-verification",

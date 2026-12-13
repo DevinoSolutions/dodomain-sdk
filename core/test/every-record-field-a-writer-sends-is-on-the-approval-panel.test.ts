@@ -46,6 +46,9 @@ import {
   type SessionRecord,
 } from "../src/records.ts";
 import { spaceshipRecordItems } from "../src/spaceship.ts";
+import { gandiRrsetWrites } from "../src/gandi.ts";
+import { infomaniakRecordBodies } from "../src/infomaniak.ts";
+import { ionosRecordBodies } from "../src/ionos.ts";
 
 const DOMAIN = "customer.com";
 
@@ -169,6 +172,9 @@ const WRITERS: Record<Exclude<ConnectWriteTier, "manual">, (r: SessionRecord[]) 
   dynadot_oauth: (records) => dynadotRecordBodies(DOMAIN, records),
   netlify_oauth: (records) => netlifyRecordBodies(DOMAIN, records),
   namecheap_oauth: (records) => namecheapRecordItems(DOMAIN, records).items,
+  gandi_api_key: (records) => gandiRrsetWrites(DOMAIN, records),
+  infomaniak_api_key: (records) => infomaniakRecordBodies(DOMAIN, records),
+  ionos_api_key: (records) => ionosRecordBodies(DOMAIN, records),
   domain_connect: domainConnectRecipe,
 };
 
@@ -262,6 +268,44 @@ test("the TTL row shows the exact TTL each tier's writer sends, and names who ch
     );
     assert.equal(row?.value, String(written));
   }
+  // Gandi clamps to LiveDNS's 300..2592000 for a NEW set, and the row says an
+  // existing set keeps its own TTL (gandi.ts PATCHes values without a TTL).
+  for (const [requested, written] of [
+    [30, 300],
+    [9_999_999, 2_592_000],
+  ] as const) {
+    const record = { ...BASE.TXT, ttl: requested };
+    assert.deepEqual(ttlsIn(gandiRrsetWrites(DOMAIN, [record])), [written]);
+    const row = recordDisplayFields(record, DOMAIN, "gandi_api_key").find((r) => r.key === "ttl");
+    assert.equal(row?.value, String(written));
+    assert.match(row?.note ?? "", /already has TXT records keeps its own/);
+  }
+  // Infomaniak clamps to its 300..86400 window the same way, and an existing
+  // record keeps its own TTL (infomaniak.ts only ever creates a record).
+  for (const [requested, written] of [
+    [30, 300],
+    [9_999_999, 86_400],
+  ] as const) {
+    const record = { ...BASE.TXT, ttl: requested };
+    assert.deepEqual(ttlsIn(infomaniakRecordBodies(DOMAIN, [record])), [written]);
+    const row = recordDisplayFields(record, DOMAIN, "infomaniak_api_key").find(
+      (r) => r.key === "ttl",
+    );
+    assert.equal(row?.value, String(written));
+    assert.match(row?.note ?? "", /already has TXT records keeps its own/);
+  }
+  // IONOS clamps to its 300..86400 window the same way, and an existing
+  // record keeps its own TTL (ionos.ts only ever creates a record).
+  for (const [requested, written] of [
+    [30, 300],
+    [9_999_999, 86_400],
+  ] as const) {
+    const record = { ...BASE.TXT, ttl: requested };
+    assert.deepEqual(ttlsIn(ionosRecordBodies(DOMAIN, [record])), [written]);
+    const row = recordDisplayFields(record, DOMAIN, "ionos_api_key").find((r) => r.key === "ttl");
+    assert.equal(row?.value, String(written));
+    assert.match(row?.note ?? "", /already has TXT records keeps its own/);
+  }
   // No TTL requested: a tier that sends only a requested one shows no row; a
   // tier that writes its own still shows it, from what its writer sends.
   const { ttl: _omitted, ...withoutTtl } = BASE.SRV;
@@ -335,7 +379,15 @@ test("each record type's rows are its type, its full name, then exactly the fiel
       ["type", "host", ...listed],
       type,
     );
-    assert.deepEqual(rows[0], { key: "type", label: "Type", value: type, note: null, setBy: null });
+    assert.deepEqual(rows[0], {
+      key: "type",
+      label: "Type",
+      value: type,
+      note: null,
+      setBy: null,
+      // The same row as catalog keys (T-26865), what a page in another language says.
+      words: { label: "type", value: null, note: null, setBy: null },
+    });
     assert.equal(rows[1]?.value, fqdnFor(record.host, DOMAIN));
   }
   const rowsOf = (record: SessionRecord) =>
@@ -373,7 +425,14 @@ test("two SRV records that differ only by port, and a CAA issue beside an issuew
   const wild = recordDisplayFields({ ...BASE.CAA, tag: "issuewild" }, DOMAIN, "cloudflare_oauth");
   assert.deepEqual(
     issue.find((r) => r.key === "tag"),
-    { key: "tag", label: "Tag", value: "issue", note: "who may issue certificates", setBy: null },
+    {
+      key: "tag",
+      label: "Tag",
+      value: "issue",
+      note: "who may issue certificates",
+      setBy: null,
+      words: { label: "tag", value: null, note: { key: "caaIssue" }, setBy: null },
+    },
   );
   assert.deepEqual(
     wild.find((r) => r.key === "tag"),
@@ -383,6 +442,7 @@ test("two SRV records that differ only by port, and a CAA issue beside an issuew
       value: "issuewild",
       note: "who may issue wildcard certificates",
       setBy: null,
+      words: { label: "tag", value: null, note: { key: "caaIssuewild" }, setBy: null },
     },
   );
   const critical = recordDisplayFields({ ...BASE.CAA, flags: 128 }, DOMAIN, "cloudflare_oauth");

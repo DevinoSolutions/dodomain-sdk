@@ -110,6 +110,7 @@ export type {
   ReverifyConnectionResult,
   RotateSecretKeyInput,
   RotateSecretKeyResult,
+  SessionLocale,
   SessionWarning,
   TlsIssuanceAdvisory,
   WebhookEndpoint,

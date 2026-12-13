@@ -201,9 +201,20 @@ export interface DomainConnectTemplate {
    * so no provider serves it. The matcher still compiles to it (an unserved
    * template probes 404 and the flow degrades to manual, like any other), but
    * every surface that judges a provider's coverage leaves it out — see
-   * `PREPARED_SERVICE_IDS`.
+   * `PREPARED_SERVICE_IDS` / `COVERAGE_EXCLUDED_SERVICE_IDS`.
    */
   prepared?: boolean;
+  /**
+   * `true` ⇒ merged upstream and served by SOME providers, but an optional
+   * EXTRA: the flow offers its one-click wherever it is served, the nightly
+   * watch probes it, and a proven apply is recorded, yet it is never part of
+   * the set a provider's coverage is judged on ("all templates"). Promoting an
+   * extra into that set would read as every provider that serves the core
+   * templates but not this one LOSING coverage on the day it is promoted. Never
+   * set together with `prepared` (domain-connect-templates.test.ts pins it).
+   * See `EXTRA_SERVICE_IDS` / `COVERAGE_EXCLUDED_SERVICE_IDS`.
+   */
+  extra?: boolean;
   records: readonly DomainConnectTemplateRecordShape[];
 }
 
@@ -515,7 +526,11 @@ export const DOMAIN_CONNECT_TEMPLATES = [
     // instances on one domain; neither apply may remove the other's records.
     multiInstance: true,
     sharedProviderName: true,
-    prepared: true,
+    // An EXTRA, not prepared: merged upstream as Domain-Connect/Templates#2661
+    // (2026-10-29, version 1) and served by GoDaddy, whose apply is proven
+    // (2026-12-12, T-26862, PROVEN_APPLIES); Cloudflare 404s it. The other
+    // three purpose-scoped templates below are not upstream and stay prepared.
+    extra: true,
     records: [
       {
         sessionType: "TXT",
@@ -714,6 +729,29 @@ export const PREPARED_SERVICE_IDS: ReadonlySet<string> = new Set(
     .map((template) => template.serviceId),
 );
 
+/**
+ * The serviceIds marked `extra` (merged upstream, served by some providers, an
+ * optional addition). The provider watch probes them and PROVEN_APPLIES records
+ * their applies, but no coverage verdict counts them.
+ */
+export const EXTRA_SERVICE_IDS: ReadonlySet<string> = new Set(
+  (DOMAIN_CONNECT_TEMPLATES as readonly DomainConnectTemplate[])
+    .filter((template) => template.extra === true)
+    .map((template) => template.serviceId),
+);
+
+/**
+ * The ONE home for what "all templates" leaves out: every `prepared` and every
+ * `extra` serviceId. Every surface that judges how much of DoDomain's template
+ * set a provider covers (core one-click.ts `templateOneClickCoverage`, core
+ * provider-watch.ts `provenOneClickProviders`, the preflight matrix, the
+ * watch's `ourTemplates.serviceIds` columns) judges only the OTHER templates.
+ */
+export const COVERAGE_EXCLUDED_SERVICE_IDS: ReadonlySet<string> = new Set([
+  ...PREPARED_SERVICE_IDS,
+  ...EXTRA_SERVICE_IDS,
+]);
+
 /** The registry entry for a serviceId. Throws on an unknown id — every caller
  * holds a `DomainConnectServiceId`, so a miss is a programming error. */
 export function domainConnectTemplate(serviceId: DomainConnectServiceId): DomainConnectTemplate {
@@ -812,14 +850,20 @@ export const DOMAIN_CONNECT_TEMPLATE_VARIANTS: readonly DomainConnectTemplateVar
  * order and discovery.ts's refusal table; values are sibling serviceIds from
  * DOMAIN_CONNECT_TEMPLATE_VARIANTS. A provider not listed gets the originals.
  *
- * TODO(scope): GoDaddy's reseller platform (domainconnect.api.secureserver.net)
- * runs the same software but publishes its own settings `providerId`, which we
- * have not read (no reseller-hosted zone), so a reseller zone still gets the
- * `token` originals. Add its providerId here once known (discovery.ts carries
- * the same caveat for the refusal table).
+ * GoDaddy's reseller platform (domainconnect.api.secureserver.net, e.g. 123 Reg)
+ * runs the same software and publishes the settings `providerId`
+ * "secureserver.net" (read 2026-12-03 from
+ * https://domainconnect.api.secureserver.net/v2/datalogos.co.uk/settings), and
+ * serves the same -v2 siblings (200 the same day), so it gets the same three.
+ * No apply is proven there: we own no reseller-hosted zone.
  */
 const TEMPLATE_VARIANTS_BY_DNS_PROVIDER: Readonly<Record<string, readonly string[]>> = {
   "godaddy.com": [
+    "domain-verification-v2",
+    "custom-subdomain-cname-with-verification-v2",
+    "apex-a-with-verification-v2",
+  ],
+  "secureserver.net": [
     "domain-verification-v2",
     "custom-subdomain-cname-with-verification-v2",
     "apex-a-with-verification-v2",

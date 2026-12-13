@@ -37,6 +37,16 @@ export function apexOf(fqdn: string): string {
  * (apps/web sessions route) and again by both one-click writers.
  */
 export function isNsAtZoneApex(fqdn: string): boolean {
+  return isRootDomain(fqdn);
+}
+
+/**
+ * True when `fqdn` IS its registrable domain ("acme.com", "acme.co.uk"), false
+ * for any name under it ("app.acme.com"). The dashboard's "root domain or
+ * subdomain" cut (data moat N3, apps/web lib/domain-shape.ts) reads this, so
+ * the cut and the NS-at-apex guard can never disagree about what a root is.
+ */
+export function isRootDomain(fqdn: string): boolean {
   const host = fqdn.trim().replace(/\.$/, "").toLowerCase();
   return apexOf(host) === host;
 }

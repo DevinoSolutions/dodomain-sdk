@@ -644,6 +644,33 @@ test("Gandi LiveDNS NS → tier 3 guided", async () => {
   assert.equal(m.tier, 3);
 });
 
+test("IONOS customer NS (ns1<NNN>.ui-dns.*) → tier 2 Domain Connect, with a confident match", async () => {
+  const m = await detectProvider("x.example.com", {
+    resolveNs: nsReturning([
+      "ns1045.ui-dns.com",
+      "ns1045.ui-dns.de",
+      "ns1045.ui-dns.org",
+      "ns1045.ui-dns.biz",
+    ]),
+    discover: discoverThrows,
+  });
+  assert.equal(m.provider, "ionos");
+  assert.equal(m.label, "IONOS");
+  assert.equal(m.confidence, "high");
+  assert.equal(m.tier, 2);
+});
+
+test("Infomaniak NS → tier 3 guided, with a confident match", async () => {
+  const m = await detectProvider("x.example.com", {
+    resolveNs: nsReturning(["ns11.infomaniak.ch", "ns12.infomaniak.ch"]),
+    discover: discoverThrows,
+  });
+  assert.equal(m.provider, "infomaniak");
+  assert.equal(m.label, "Infomaniak");
+  assert.equal(m.confidence, "high");
+  assert.equal(m.tier, 3);
+});
+
 test("one.com NS → tier 3 guided", async () => {
   const m = await detectProvider("x.example.com", {
     resolveNs: nsReturning(["ns01.one.com", "ns02.one.com"]),

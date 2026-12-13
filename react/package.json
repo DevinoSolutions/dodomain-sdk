@@ -1,6 +1,6 @@
 {
   "name": "@dodomain/react",
-  "version": "0.1.2",
+  "version": "0.2.0",
   "description": "Custom domains for SaaS in React — the official DoDomain bindings: a hook (and drop-in button) around the @dodomain/connect modal widget (Cloudflare one-click, Domain Connect, guided DNS).",
   "license": "MIT",
   "author": "Devino Solutions Inc",
@@ -63,7 +63,7 @@
     "react": ">=18"
   },
   "dependencies": {
-    "@dodomain/connect": "^0.3.2"
+    "@dodomain/connect": "^0.4.0"
   },
   "devDependencies": {
     "@size-limit/preset-small-lib": "^14.3.0",

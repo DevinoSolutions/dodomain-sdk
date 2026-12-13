@@ -13,6 +13,7 @@ import {
   SANDBOX_NOTE,
   SANDBOX_SLOW_VERIFY_AFTER_MS,
   sandboxDetection,
+  sandboxDomainFor,
   sandboxScenarioFor,
   simulateSandboxVerification,
 } from "../src/sandbox.ts";
@@ -36,6 +37,15 @@ test("the five reserved names map to their scenarios", () => {
     assert.equal(connectSessionModeFor(name), "sandbox", name);
     assert.equal(isSandboxDomain(name), true, name);
   }
+});
+
+test("sandboxDomainFor names the reserved name of each scenario, read back from the table", () => {
+  for (const name of SANDBOX_DOMAIN_NAMES) {
+    const scenario = sandboxScenarioFor(name);
+    assert.ok(scenario);
+    assert.equal(sandboxDomainFor(scenario), name);
+  }
+  assert.equal(sandboxDomainFor("verified"), "verified.test");
 });
 
 test("a lookalike, a subdomain, a case or trailing-dot variant and punycode are never sandbox", () => {

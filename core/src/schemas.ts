@@ -9,6 +9,7 @@
 // truth) is exported either way.
 
 import { z } from "./zod-runtime.ts";
+import { LOCALES } from "./locales.ts";
 import { VERIFICATION_OUTCOMES } from "./verify-types.ts";
 
 import { BRAND_COLOR_PATTERN, CONNECT_COPY_MAX_LENGTH, CONNECT_FONT_PRESETS } from "./branding.ts";
@@ -147,6 +148,46 @@ function refineCreateSessionRecordNames(
   });
 }
 
+/** Longest `customerRef` a session accepts (data moat N6). */
+export const CUSTOMER_REF_MAX = 64;
+
+/**
+ * The integrator's OWN id for the customer a session is for (data moat N6,
+ * T-24645): `cus_123`, `acme-42`, a UUID. Optional on session create, stored on
+ * the session, echoed as `data.customerRef` in every webhook about it, and the
+ * key the dashboard's Customers directory groups by. OPAQUE by design: letters,
+ * digits and `_ . : -` only, 1 to CUSTOMER_REF_MAX, starting with a letter or
+ * digit. No `@` and no spaces, so an email address or a person's name cannot be
+ * sent as one; the docs say to send an id, never personal data.
+ */
+export const zCustomerRef = z
+  .string()
+  .regex(/^[A-Za-z0-9][A-Za-z0-9_.:-]*$/, {
+    message:
+      "customerRef must be an id: letters, digits and _ . : - only, starting with a letter or digit.",
+  })
+  .max(CUSTOMER_REF_MAX, {
+    message: `customerRef is too long (${CUSTOMER_REF_MAX} characters max).`,
+  });
+
+/** Longest `locale` a session accepts: RFC 5646 §4.4.1's recommended 35. */
+export const SESSION_LOCALE_MAX = 35;
+
+/**
+ * The language the end-user connect pages should speak (T-26865): a BCP 47 tag
+ * such as `fr`, `fr-CA` or `pt-BR`. Optional on session create. ANY tag is
+ * accepted: the server stores the supported locale it means (`fr-CA` is `fr`,
+ * one of @dodomain/core/locales `LOCALES`), or English for a tag it does not
+ * know, and the create response echoes what it stored. An unknown language is
+ * never an error. Only the length is bounded.
+ */
+export const zSessionLocale = z.string().max(SESSION_LOCALE_MAX, {
+  message: `locale is too long (${SESSION_LOCALE_MAX} characters max).`,
+});
+
+/** A locale the server stored for a session: one of LOCALES. */
+export const zStoredSessionLocale = z.enum(LOCALES);
+
 // The body's fields without the object-level name refinement: zod 4 refuses
 // `.omit()` on a refined object, and the keyless body omits `appId`. Both
 // exported schemas below apply refineCreateSessionRecordNames themselves.
@@ -182,6 +223,21 @@ const zCreateSessionFields = z.object({
       message: "returnUrl must not contain embedded credentials.",
     })
     .optional(),
+  /**
+   * ADDITIVE (data moat N6): your own id for the customer this session is for
+   * (zCustomerRef). Stored, echoed as `data.customerRef` in every webhook about
+   * the session, and used to group the dashboard's Customers directory. An id,
+   * never personal data.
+   */
+  customerRef: zCustomerRef.optional(),
+  /**
+   * ADDITIVE (T-26865): the language the hosted connect page speaks to your
+   * customer (zSessionLocale): `fr`, `fr-CA`, `pt-BR`. Outranks the customer's
+   * browser language (the widget's `locale` and the customer's own pick in the
+   * page's language menu outrank it). An unknown tag is accepted and stored as
+   * English. Omit it to follow the browser.
+   */
+  locale: zSessionLocale.optional(),
 });
 
 export const zCreateSessionInput = zCreateSessionFields.superRefine(refineCreateSessionRecordNames);
@@ -257,6 +313,12 @@ export const zCreateSessionResponse = z.object({
   records: z.array(zComposedRecord),
   /** Advisories about an accepted request; omitted when there are none. */
   warnings: z.array(zSessionWarning).optional(),
+  /**
+   * ADDITIVE (T-26865), present only when the request sent `locale`: the
+   * supported locale it was stored as (`fr-CA` answers `fr`, a tag DoDomain
+   * does not know answers `en`).
+   */
+  locale: zStoredSessionLocale.optional(),
 });
 
 export type CreateSessionResponse = z.infer<typeof zCreateSessionResponse>;
@@ -598,6 +660,9 @@ export const zConnectionVerifiedPayload = z.object({
    * session (a reserved `.test` name, simulated, never metered). Absent on
    * every live session's event. */
   sandbox: z.literal(true).optional(),
+  /** ADDITIVE (data moat N6): the session's `customerRef` (zCustomerRef), present
+   * only when the integrator sent one on session create. */
+  customerRef: zCustomerRef.optional(),
 });
 export type ConnectionVerifiedPayload = z.infer<typeof zConnectionVerifiedPayload>;
 
@@ -646,6 +711,9 @@ export const zConnectionDnsDriftPayload = z.object({
    * session (a reserved `.test` name, simulated, never metered). Absent on
    * every live session's event. */
   sandbox: z.literal(true).optional(),
+  /** ADDITIVE (data moat N6): the session's `customerRef` (zCustomerRef), present
+   * only when the integrator sent one on session create. */
+  customerRef: zCustomerRef.optional(),
 });
 export type ConnectionDnsDriftPayload = z.infer<typeof zConnectionDnsDriftPayload>;
 
@@ -675,6 +743,9 @@ export const zConnectionSessionFailedPayload = z.object({
    * session (a reserved `.test` name, simulated, never metered). Absent on
    * every live session's event. */
   sandbox: z.literal(true).optional(),
+  /** ADDITIVE (data moat N6): the session's `customerRef` (zCustomerRef), present
+   * only when the integrator sent one on session create. */
+  customerRef: zCustomerRef.optional(),
 });
 export type ConnectionSessionFailedPayload = z.infer<typeof zConnectionSessionFailedPayload>;
 
@@ -704,6 +775,9 @@ export const zConnectionDisconnectedPayload = z.object({
    * session (a reserved `.test` name, simulated, never metered). Absent on
    * every live session's event. */
   sandbox: z.literal(true).optional(),
+  /** ADDITIVE (data moat N6): the session's `customerRef` (zCustomerRef), present
+   * only when the integrator sent one on session create. */
+  customerRef: zCustomerRef.optional(),
 });
 export type ConnectionDisconnectedPayload = z.infer<typeof zConnectionDisconnectedPayload>;
 
@@ -722,6 +796,9 @@ export const zSessionCompletedPayload = z.object({
    * session (a reserved `.test` name, simulated, never metered). Absent on
    * every live session's event. */
   sandbox: z.literal(true).optional(),
+  /** ADDITIVE (data moat N6): the session's `customerRef` (zCustomerRef), present
+   * only when the integrator sent one on session create. */
+  customerRef: zCustomerRef.optional(),
 });
 export type SessionCompletedPayload = z.infer<typeof zSessionCompletedPayload>;
 
@@ -735,6 +812,9 @@ export const zSessionAbandonedPayload = z.object({
    * session (a reserved `.test` name, simulated, never metered). Absent on
    * every live session's event. */
   sandbox: z.literal(true).optional(),
+  /** ADDITIVE (data moat N6): the session's `customerRef` (zCustomerRef), present
+   * only when the integrator sent one on session create. */
+  customerRef: zCustomerRef.optional(),
 });
 export type SessionAbandonedPayload = z.infer<typeof zSessionAbandonedPayload>;
 
@@ -848,9 +928,9 @@ export const zCheckDomainResponse = z.object({
    * one-click API integration is enabled (Porkbun today, reported at tier 3).
    * `tier: 2` alone only means the provider SPEAKS Domain Connect: a provider
    * that serves none of the templates (IONOS today) answers `false`. Fails
-   * closed: a probe that could not finish is `false`. Provider-level only: a
-   * session also needs a plan with one-click (Pro/Scale), and its records must
-   * fit what that path can write. Verdict: core one-click.ts
+   * closed: a probe that could not finish is `false`. Provider-level only:
+   * every plan includes one-click, and a session's records must still fit
+   * what that path can write. Verdict: core one-click.ts
    * `oneClickAvailableFor`. Added 2026-10-14, additive — every published SDK
    * ignores unknown fields.
    */
@@ -1754,6 +1834,129 @@ export type SpaceshipApplyOutcomeCode = (typeof SPACESHIP_APPLY_OUTCOMES)[number
 export const zSpaceshipApplyResponse = z.object({ outcome: z.enum(SPACESHIP_APPLY_OUTCOMES) });
 export type SpaceshipApplyResponse = z.infer<typeof zSpaceshipApplyResponse>;
 
+// ── /api/v1/sessions/:token/gandi/apply ─────────────────────────────────────
+// The Gandi LiveDNS token connect (dark until GANDI_KEY_CONNECT_ENABLED,
+// T-26866), the Spaceship connect's twin. The end user pastes a Gandi Personal
+// Access Token on the hosted connect page; the route uses it for that one
+// request and keeps nothing (packages/core gandi.ts, scripts/check-gandi-bans.sh).
+//
+// The token travels as `Authorization: Bearer <token>`, so the charset is what
+// a header value carries with no escaping and nothing a paste could smuggle
+// (whitespace, control characters, quotes). Gandi documents no fixed format
+// (its API reference samples `pat_abc-123`, its help centre a 40-hex string),
+// so the bounds are generous. Whitespace around a paste is trimmed first.
+// A plain object, like zSpaceshipApplyInput: unknown keys are stripped.
+const GANDI_CREDENTIAL = /^[A-Za-z0-9._~+/=-]+$/;
+export const zGandiApplyInput = z.object({
+  token: z.string().trim().min(16).max(512).regex(GANDI_CREDENTIAL),
+});
+
+/**
+ * Every outcome the Gandi apply route answers 200 with: the same vocabulary as
+ * SPACESHIP_APPLY_OUTCOMES, read the same way. `key_refused`: Gandi answered
+ * 401. `scope_missing`: Gandi answered 403, which its reference uses for an
+ * expired token, a token without the permission, and an unknown token alike.
+ * `not_in_account`: the domain is not a LiveDNS domain this token can reach.
+ */
+export const GANDI_APPLY_OUTCOMES = [
+  "connected",
+  "pending",
+  "records",
+  "key_refused",
+  "scope_missing",
+  "not_in_account",
+  "rate_limited",
+  "retry",
+  "unreadable",
+  "conflict",
+  "error",
+] as const;
+export type GandiApplyOutcomeCode = (typeof GANDI_APPLY_OUTCOMES)[number];
+export const zGandiApplyResponse = z.object({ outcome: z.enum(GANDI_APPLY_OUTCOMES) });
+export type GandiApplyResponse = z.infer<typeof zGandiApplyResponse>;
+
+// ── /api/v1/sessions/:token/infomaniak/apply ────────────────────────────────
+// The Infomaniak API-token connect (dark until INFOMANIAK_KEY_CONNECT_ENABLED,
+// T-26867), the Spaceship connect's twin. The end user pastes an Infomaniak API
+// token (scope `dns:write`) on the hosted connect page; the route uses it for
+// that one request and keeps nothing (packages/core infomaniak.ts,
+// scripts/check-infomaniak-bans.sh).
+//
+// The token travels as `Authorization: Bearer <token>`, so the charset is what
+// a header value carries with no escaping and nothing a paste could smuggle
+// (whitespace, control characters, quotes). Infomaniak documents no fixed
+// format, so the bounds are generous. Whitespace around a paste is trimmed
+// first. A plain object, like zSpaceshipApplyInput: unknown keys are stripped.
+const INFOMANIAK_CREDENTIAL = /^[A-Za-z0-9._~+/=-]+$/;
+export const zInfomaniakApplyInput = z.object({
+  token: z.string().trim().min(16).max(512).regex(INFOMANIAK_CREDENTIAL),
+});
+
+/**
+ * Every outcome the Infomaniak apply route answers 200 with: the same
+ * vocabulary as SPACESHIP_APPLY_OUTCOMES, read the same way. `key_refused`:
+ * Infomaniak answered 401 (`not_authorized`). `scope_missing`: it answered 403,
+ * a token without `dns:write` or from another account. `not_in_account`: the
+ * zone is not one this token reaches (404).
+ */
+export const INFOMANIAK_APPLY_OUTCOMES = [
+  "connected",
+  "pending",
+  "records",
+  "key_refused",
+  "scope_missing",
+  "not_in_account",
+  "rate_limited",
+  "retry",
+  "unreadable",
+  "conflict",
+  "error",
+] as const;
+export type InfomaniakApplyOutcomeCode = (typeof INFOMANIAK_APPLY_OUTCOMES)[number];
+export const zInfomaniakApplyResponse = z.object({ outcome: z.enum(INFOMANIAK_APPLY_OUTCOMES) });
+export type InfomaniakApplyResponse = z.infer<typeof zInfomaniakApplyResponse>;
+
+// ── /api/v1/sessions/:token/ionos/apply ─────────────────────────────────────
+// The IONOS API-key connect (dark until IONOS_KEY_CONNECT_ENABLED, T-27105),
+// the Spaceship connect's twin. The end user creates an IONOS API key in the
+// developer portal (developer.hosting.ionos.com) and pastes it on the hosted
+// connect page; the route uses it for that one request and keeps nothing
+// (packages/core ionos.ts, scripts/check-ionos-bans.sh).
+//
+// IONOS shows the key once as `<publicprefix>.<secret>` (a hex prefix, a dot,
+// a URL-safe secret) and it travels whole as the `X-API-Key` header, so the
+// shape is exactly that: one dot, header-safe characters either side, nothing
+// a paste could smuggle (whitespace, control characters, quotes). Whitespace
+// around a paste is trimmed first. A plain object, like zSpaceshipApplyInput:
+// unknown keys are stripped.
+const IONOS_CREDENTIAL = /^[A-Za-z0-9]{8,128}\.[A-Za-z0-9_-]{16,384}$/;
+export const zIonosApplyInput = z.object({
+  key: z.string().trim().min(26).max(512).regex(IONOS_CREDENTIAL),
+});
+
+/**
+ * Every outcome the IONOS apply route answers 200 with: the same vocabulary as
+ * SPACESHIP_APPLY_OUTCOMES, read the same way. `key_refused`: IONOS answered
+ * 401. `scope_missing`: it answered 403. `not_in_account`: no zone this key
+ * reaches holds the domain (or only a secondary one does).
+ */
+export const IONOS_APPLY_OUTCOMES = [
+  "connected",
+  "pending",
+  "records",
+  "key_refused",
+  "scope_missing",
+  "not_in_account",
+  "rate_limited",
+  "retry",
+  "unreadable",
+  "conflict",
+  "error",
+] as const;
+export type IonosApplyOutcomeCode = (typeof IONOS_APPLY_OUTCOMES)[number];
+export const zIonosApplyResponse = z.object({ outcome: z.enum(IONOS_APPLY_OUTCOMES) });
+export type IonosApplyResponse = z.infer<typeof zIonosApplyResponse>;
+
 // ── /api/v1/webhook-endpoints ───────────────────────────────────────────────
 // The REST lifecycle for an app's webhook endpoints (2026-08-17): the same set
 // the dashboard's Webhooks card manages, so an integrator can drive it from CI/
@@ -1866,3 +2069,254 @@ export const zRotateAppSecretKeyResponse = z.object({
 });
 
 export type RotateAppSecretKeyResponse = z.infer<typeof zRotateAppSecretKeyResponse>;
+
+// ── Landing lead: "I want one click for this" (dodomain.io home hero) ──────
+// A visitor typed a domain into the home page's lookup, saw where its DNS is
+// hosted, and left an email to hear when one click works there (or how to turn
+// it on in their app). ONE shape for both hops: the landing's same-origin proxy
+// (apps/landing src/app/api/lead/route.ts) refuses a body this rejects before
+// any cross-service traffic, and apps/web POST /api/public/landing-lead parses
+// it again before it stores anything (lib/landing-leads.ts). Storing a lead
+// NEVER sends mail: a person follows up by hand.
+//
+// Two kinds share the table. An EMAIL lead ("home-hero" under the lookup on a
+// guided host, "home-hero-one-click" under the lookup on a one-click host, or
+// "home-providers" on a Guided provider tile) carries the visitor's email. A
+// LOOKUP lead ("home-hero-lookup") is a domain the visitor typed into the
+// lookup, with no email at all (Amin 2026-12-03: the typed domain IS the lead);
+// its email is the empty string, so the (email, domain) key still counts a
+// repeat instead of duplicating it. No lead row ever holds an IP address.
+
+/** Where on the marketing site a lead was captured. */
+export const LANDING_LEAD_SOURCES = [
+  "home-hero",
+  "home-providers",
+  "home-hero-lookup",
+  "home-hero-one-click",
+] as const;
+
+/** The one source whose leads carry no email: a domain typed into the lookup. */
+export const LANDING_LOOKUP_LEAD_SOURCE =
+  "home-hero-lookup" satisfies (typeof LANDING_LEAD_SOURCES)[number];
+
+/** The provider grid's "I want one click here" form: the one source whose
+ * domain may be empty. */
+export const LANDING_PROVIDER_LEAD_SOURCE =
+  "home-providers" satisfies (typeof LANDING_LEAD_SOURCES)[number];
+
+/** The hero card's optional email ask on a host where one click already
+ * works (Amin audit 2026-12-10, A1(c)): the visitor's own looked-up domain,
+ * and an email so a person can write once about connecting it. */
+export const LANDING_ONE_CLICK_LEAD_SOURCE =
+  "home-hero-one-click" satisfies (typeof LANDING_LEAD_SOURCES)[number];
+
+/** The version of what the page told the visitor about a landing lead. Bump
+ * it when those words change, so every stored lead says which promise it was
+ * given.
+ *
+ * 2026-12-10 (Amin audit, R3): the hero field carries no line under it any
+ * more (Aladdin 2026-12-07 18:30), so this version records the page as it is
+ * now. An EMAIL lead (the provider grid's and the hero card's "Notify me"
+ * form, guided-waitlist.tsx) was shown "One email from a person at DoDomain,
+ * about <host>. Nothing automated." with the Privacy link, under its email
+ * field. A ONE-CLICK email lead (the hero card's optional ask on a host where
+ * one click works) was shown "One email from a person at DoDomain, about
+ * connecting <domain>. Nothing automated." with the same link. A LOOKUP lead (a typed domain, no email) was promised nothing on the
+ * page; the Privacy Policy's "Domain lookups" line, updated the same day,
+ * says what is kept. */
+export const LANDING_LEAD_CONSENT_VERSION = "2026-12-10";
+
+/** The one email shape every landing lead form accepts. */
+const zLandingLeadEmail = z
+  .string()
+  .trim()
+  .toLowerCase()
+  .max(254)
+  .regex(/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/, {
+    message: "Enter an email like you@yourapp.com.",
+  });
+
+export const zLandingLeadInput = z
+  .object({
+    /** Empty for a lookup lead (LANDING_LOOKUP_LEAD_SOURCE), required otherwise. */
+    email: z
+      .union([zLandingLeadEmail, z.literal("")])
+      .optional()
+      .transform((email) => email ?? ""),
+    /** Empty only on a provider-tile lead (LANDING_PROVIDER_LEAD_SOURCE):
+     * Aladdin's note 11 asks for "the provider's name or the email" there, so
+     * the domain is optional on that one form (dev review 2026-12-08). */
+    domain: z
+      .union([
+        z
+          .string()
+          .trim()
+          .toLowerCase()
+          .min(4)
+          .max(253)
+          .regex(/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/, {
+            message: "Enter a domain like app.acme.com.",
+          }),
+        z.literal(""),
+      ])
+      .optional()
+      .transform((domain) => domain ?? ""),
+    /** The detect engine's provider id, `unknown` when it matched none. */
+    provider: z.string().trim().min(1).max(64),
+    /** The provider's name as the visitor saw it. */
+    providerLabel: z.string().trim().min(1).max(80),
+    /** Whether the page told the visitor one click already works there. */
+    oneClick: z.boolean(),
+    source: z.enum(LANDING_LEAD_SOURCES),
+    /** The visitor ticked nothing extra: sending the email form IS the consent
+     * to be emailed about this one provider, and the form says so under its
+     * email field. A lookup lead (no email) carries it too, for the page
+     * version it was typed on (LANDING_LEAD_CONSENT_VERSION). */
+    consentVersion: z.literal(LANDING_LEAD_CONSENT_VERSION),
+    /** The first-touch attribution the page read (packages/ui first-touch.ts),
+     * re-sanitized by the receiver; absent when the visitor declined cookies. */
+    firstTouch: z.unknown().optional(),
+    /** A field people never see. A filled one is a bot: refused, not stored. */
+    website: z.string().max(0).optional(),
+  })
+  .superRefine((lead, ctx) => {
+    const lookup = lead.source === LANDING_LOOKUP_LEAD_SOURCE;
+    if (lookup && lead.email !== "") {
+      ctx.addIssue({ code: "custom", path: ["email"], message: "A lookup lead carries no email." });
+    }
+    if (!lookup && lead.email === "") {
+      ctx.addIssue({
+        code: "custom",
+        path: ["email"],
+        message: "Enter an email like you@yourapp.com.",
+      });
+    }
+    if (lead.domain === "" && lead.source !== LANDING_PROVIDER_LEAD_SOURCE) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["domain"],
+        message: "Enter a domain like app.acme.com.",
+      });
+    }
+  });
+
+export type LandingLeadInput = z.infer<typeof zLandingLeadInput>;
+
+// ── Landing volume contact: the Enterprise card's request form ──────────────
+// Aladdin 2026-12-09: the home pricing's Enterprise door asked for an email
+// ("Email us about volume", a mailto). It is now a short form built into
+// DoDomain: name, work email, company, a monthly volume range and an optional
+// note. It rides the SAME lead path as the forms above (the landing's
+// same-origin proxy, then apps/web POST /api/public/landing-lead), stored as a
+// LandingLead row with this source, and the team is told through the worker
+// (lib/landing-volume-contact.ts). Spam guards live in the shape itself: hard
+// length caps, no control characters in the one-line fields, a honeypot the
+// server drops (logged), and the time the form was open, refused under
+// LANDING_VOLUME_MIN_FILL_MS.
+
+/** The source of a volume contact request. Not in LANDING_LEAD_SOURCES: its
+ * shape is its own (zLandingVolumeContactInput). */
+export const LANDING_VOLUME_LEAD_SOURCE = "home-enterprise";
+
+/** The promise the visitor saw above the button. Bump it when that copy changes. */
+export const LANDING_VOLUME_CONSENT_VERSION = "2026-12-09";
+
+/** Below this, a form was filled by a script, not a person. The page waits out
+ * the rest itself, so a quick person is never refused. */
+export const LANDING_VOLUME_MIN_FILL_MS = 3000;
+
+/** The monthly volume choices (domains connected a month), and the words every
+ * surface shows for them (the form's select, the team's email, the internal
+ * leads list). */
+export const LANDING_VOLUME_RANGES = [
+  "up-to-10k",
+  "10k-50k",
+  "50k-250k",
+  "over-250k",
+  "not-sure",
+] as const;
+export type LandingVolumeRange = (typeof LANDING_VOLUME_RANGES)[number];
+export const LANDING_VOLUME_RANGE_LABELS: Record<LandingVolumeRange, string> = {
+  "up-to-10k": "Up to 10,000",
+  "10k-50k": "10,000 to 50,000",
+  "50k-250k": "50,000 to 250,000",
+  "over-250k": "More than 250,000",
+  "not-sure": "Not sure yet",
+};
+
+/** One line of text: trimmed, capped, and no control characters (a newline in
+ * a name would otherwise reach an email subject). */
+const oneLine = (max: number, empty: string, long: string) =>
+  z
+    .string()
+    .trim()
+    .min(1, { message: empty })
+    .max(max, { message: long })
+    .regex(/^[^\p{Cc}]*$/u, { message: "Use one line of plain text." });
+
+export const zLandingVolumeContactInput = z.object({
+  source: z.literal(LANDING_VOLUME_LEAD_SOURCE),
+  name: oneLine(100, "Enter your name.", "Keep your name under 100 characters."),
+  email: zLandingLeadEmail,
+  company: oneLine(120, "Enter your company.", "Keep the company under 120 characters."),
+  volume: z.enum(LANDING_VOLUME_RANGES, { message: "Pick your monthly volume." }),
+  message: z
+    .string()
+    .trim()
+    .max(1000, { message: "Keep the note under 1,000 characters." })
+    .optional()
+    .transform((message) => message ?? ""),
+  consentVersion: z.literal(LANDING_VOLUME_CONSENT_VERSION),
+  /** How long the form was open before it was sent, in milliseconds. */
+  fillMs: z.number().int().min(0).max(86_400_000),
+  /** As on zLandingLeadInput: re-sanitized by the receiver. */
+  firstTouch: z.unknown().optional(),
+  /** A field people never see. Accepted here so the server can drop a filled
+   * one quietly (and log it) instead of telling a bot what tripped it. */
+  website: z.string().max(500).optional(),
+  /** The Cloudflare Turnstile widget's token (apps/web lib/turnstile.ts checks
+   * it with siteverify). Absent when the landing has no site key. Cloudflare
+   * caps a token at 2,048 characters. */
+  turnstileToken: z.string().max(2048).optional(),
+});
+
+export type LandingVolumeContactInput = z.infer<typeof zLandingVolumeContactInput>;
+
+/** Parses any body the landing lead path accepts: a volume contact request by
+ * its source, every other lead with zLandingLeadInput. The proxy and the app
+ * route both call this, so the two hops can never disagree. */
+export function parseLandingLeadRequest(
+  body: unknown,
+):
+  | { success: true; data: LandingLeadInput | LandingVolumeContactInput }
+  | { success: false; error: z.ZodError } {
+  const parsed = claimsVolumeSource(body)
+    ? zLandingVolumeContactInput.safeParse(body)
+    : zLandingLeadInput.safeParse(body);
+  return parsed.success
+    ? { success: true, data: parsed.data }
+    : { success: false, error: parsed.error };
+}
+
+function claimsVolumeSource(body: unknown): boolean {
+  return (
+    typeof body === "object" &&
+    body !== null &&
+    (body as { source?: unknown }).source === LANDING_VOLUME_LEAD_SOURCE
+  );
+}
+
+/** The plain words for a body parseLandingLeadRequest refused. Plain text,
+ * never the visitor's input echoed back. */
+export function landingLeadRefusalCopy(body: unknown): string {
+  return claimsVolumeSource(body)
+    ? "Check the form and send it again."
+    : "Check the email and the domain, then send it again.";
+}
+
+/** True for a parsed volume contact request. */
+export function isLandingVolumeContact(
+  lead: LandingLeadInput | LandingVolumeContactInput,
+): lead is LandingVolumeContactInput {
+  return lead.source === LANDING_VOLUME_LEAD_SOURCE;
+}

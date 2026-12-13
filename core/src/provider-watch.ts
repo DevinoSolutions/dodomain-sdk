@@ -1,4 +1,10 @@
-import { templateServiceIdForDnsProvider } from "./domain-connect-templates.ts";
+import {
+  COVERAGE_EXCLUDED_SERVICE_IDS,
+  DOMAIN_CONNECT_TEMPLATES,
+  EXTRA_SERVICE_IDS,
+  templateServiceIdForDnsProvider,
+  type DomainConnectTemplate,
+} from "./domain-connect-templates.ts";
 import { z } from "./zod-runtime.ts";
 
 // The nightly Domain Connect provider-watch SNAPSHOT — the shape
@@ -90,7 +96,16 @@ export const zProviderWatchSnapshot = z.object({
   probedAt: z.string().datetime(),
   /** The GitHub Actions run, when produced by the workflow; null from a local run. */
   run: z.object({ id: z.string(), url: z.string().url() }).nullable(),
-  ourTemplates: z.object({ providerId: z.string(), serviceIds: z.array(z.string().min(1)) }),
+  ourTemplates: z.object({
+    providerId: z.string(),
+    /** The templates every coverage verdict and the state matrix are built from. */
+    serviceIds: z.array(z.string().min(1)),
+    /** The `extra` templates (core EXTRA_SERVICE_IDS), probed into their own
+     * cells but never part of a verdict. Absent in snapshots written before
+     * 2026-12-12. TODO(scope): the /domain-connect/<provider> pages do not
+     * render these cells yet (apps/landing components/domain-connect/provider-page.tsx). */
+    extraServiceIds: z.array(z.string().min(1)).optional(),
+  }),
   registry: z.object({
     /** Where the reference versions came from: the registry master, or our submitted copy when GitHub was unreachable. */
     source: z.enum(["registry", "local"]),
@@ -223,7 +238,169 @@ export const PROVEN_APPLIES: ReadonlyArray<{
     date: "2026-11-12",
     note: "Ownership TXT alone through the -v2 sibling, on a zone that already held another ownership value at the same name; GoDaddy kept both, and the session verified.",
   },
+  // email-sending is an `extra` template (core EXTRA_SERVICE_IDS): this row is
+  // recorded and dated, but it never changes GoDaddy's scope or any provider's
+  // verdict. T-26862: signed with _dck1, host gdses1 on the GoDaddy DNS-Hosting
+  // zone dodomaindemo.xyz (ns65/ns66.domaincontrol.com), groups spf,
+  // dkim-cname-1..3, dmarc, mail-from-mx, mail-from-spf; all seven read back on
+  // ns65 (.claude/rules/domain-connect-tier2.md, 2026-12-12 entry).
+  {
+    provider: "GoDaddy",
+    serviceId: "email-sending",
+    date: "2026-12-12",
+    note: "The whole sending set in one approval under one host: SPF, three DKIM CNAMEs, DMARC and the bounce subdomain's MX plus SPF. GoDaddy wrote SPF through its own _spfm include, which verify follows; all seven records found on the authoritative nameserver.",
+  },
 ];
+
+/* The own-API proven-apply ledger (2026-12-03). PROVEN_APPLIES above records
+   Domain Connect applies only, so every one-click DoDomain built on a
+   provider's OWN API (apps/web lib/own-api-one-click.ts OWN_API_ONE_CLICK) was
+   invisible to the public claim: the home page said "proven on Cloudflare,
+   Glauca HexDNS and Vercel" while Porkbun, DigitalOcean, Netlify and OVHcloud
+   one-click had been live in prod for weeks. Same bar as above: a real
+   consent, the records written by the provider's API and verified on a zone
+   DoDomain controls. `integration` is the OWN_API_ONE_CLICK key; `region` is
+   set when the proof covers zones in one API region only. `evidence` points at
+   the ledger that carries the proof records. Spaceship is NOT here: it is a
+   pasted-API-key flow, not a one-click consent. Hostinger, Namecheap and
+   Dynadot are dark in prod with no live write, so they are not here either. */
+export type OwnApiProofRegion = "ca";
+
+export const PROVEN_OWN_API_APPLIES: ReadonlyArray<{
+  provider: string;
+  integration: string;
+  date: string;
+  region: OwnApiProofRegion | null;
+  evidence: string;
+  note: string;
+}> = [
+  {
+    provider: "Porkbun",
+    integration: "porkbun",
+    date: "2026-10-30",
+    region: null,
+    evidence:
+      "T-10494; guides/connect-porkbun-domain-one-click; core porkbun.ts (dev proof 2026-10-29)",
+    note: "Porkbun DNS Connect live in prod: approve and deny both proven on prod; the dev proof applied SRV and CAA exactly as sent and both verified.",
+  },
+  {
+    provider: "DigitalOcean",
+    integration: "digitalocean",
+    date: "2026-11-06",
+    region: null,
+    evidence: "T-9671; RUNBOOK.md DigitalOcean section (doprod1 + dob7a/dob7b proof records)",
+    note: "OAuth public client, records written through the v2 DNS API on do.mrneon.online and verified; repeated on the same zone 2026-11-22.",
+  },
+  {
+    provider: "Netlify",
+    integration: "netlify",
+    date: "2026-11-21",
+    region: null,
+    evidence: "T-20432; apps/web lib/netlify.ts",
+    note: "Proven end to end on prod on nf.mrneon.online: token exchange, records written, revoke, then the shared DNS check connected.",
+  },
+  {
+    provider: "OVHcloud",
+    integration: "ovh",
+    date: "2026-11-11",
+    region: "ca",
+    evidence: "T-6776; apps/web lib/ovh.ts; RUNBOOK.md OVHcloud section",
+    note: "Consent, write, refresh, revoke and verify proven with the Canada application key on a zone on *.ovh.ca nameservers; the refusal path proven on prod the same day. Europe has no application key, so EU zones stay guided.",
+  },
+];
+
+/* --- The public one-click claim -------------------------------------------------
+   ONE home for "which providers can a DoDomain user set up in one click today":
+   derived from the two ledgers above, never typed. Every page, message and
+   machine surface that names the one-click providers reads this (landing
+   lib/one-click-claim.ts formats it), and apps/landing's one-click claim test
+   fails when a public sentence names a provider this list does not, or a
+   full-list sentence omits one it does. */
+
+/** How much of a provider's one-click is proven:
+ *   all        every live Domain Connect template, or the whole own-API integration;
+ *   templates  some Domain Connect templates only (the proven serviceIds);
+ *   region     an own-API integration proven for one API region's zones only. */
+export type OneClickProofScope =
+  | { kind: "all" }
+  | { kind: "templates"; serviceIds: readonly string[] }
+  | { kind: "region"; region: OwnApiProofRegion };
+
+export interface ProvenOneClickProvider {
+  provider: string;
+  via: "domain-connect" | "own-api";
+  scope: OneClickProofScope;
+  /** `YYYY-MM-DD` of the first proven apply of a live template. */
+  firstProven: string;
+  /** The `extra` templates (core `EXTRA_SERVICE_IDS`) also proven at this
+   * provider, registry order. Absent when none is: an extra never changes
+   * `scope`, `firstProven` or whether the provider is listed at all. */
+  extraServiceIds?: readonly string[];
+}
+
+/** The live registry serviceIds (neither `prepared` nor `extra`): what "all
+ * templates" means. An extra's proven apply is carried apart, in
+ * `extraServiceIds`, and never changes a provider's scope. */
+const LIVE_SERVICE_IDS: readonly string[] = (
+  DOMAIN_CONNECT_TEMPLATES as readonly DomainConnectTemplate[]
+)
+  .map((template) => template.serviceId)
+  .filter((serviceId) => !COVERAGE_EXCLUDED_SERVICE_IDS.has(serviceId));
+
+/**
+ * Every provider with a proven one-click apply: full-coverage providers first,
+ * then partial ones, alphabetical within each group (deterministic, no
+ * hand-kept ranking).
+ */
+export function provenOneClickProviders(
+  domainConnect: ReadonlyArray<{
+    provider: string;
+    serviceId: string;
+    date: string;
+  }> = PROVEN_APPLIES,
+  ownApi: ReadonlyArray<{
+    provider: string;
+    date: string;
+    region: OwnApiProofRegion | null;
+  }> = PROVEN_OWN_API_APPLIES,
+): ProvenOneClickProvider[] {
+  const out: ProvenOneClickProvider[] = [];
+  const dcProviders = [...new Set(domainConnect.map((p) => p.provider))];
+  for (const provider of dcProviders) {
+    const proofs = domainConnect.filter((p) => p.provider === provider);
+    const proven = LIVE_SERVICE_IDS.filter((id) => proofs.some((p) => p.serviceId === id));
+    if (proven.length === 0) continue;
+    const extras = [...EXTRA_SERVICE_IDS].filter((id) => proofs.some((p) => p.serviceId === id));
+    out.push({
+      provider,
+      via: "domain-connect",
+      scope:
+        proven.length === LIVE_SERVICE_IDS.length
+          ? { kind: "all" }
+          : { kind: "templates", serviceIds: proven },
+      firstProven: proofs
+        .filter((p) => LIVE_SERVICE_IDS.includes(p.serviceId))
+        .map((p) => p.date)
+        .sort()[0]!,
+      ...(extras.length > 0 ? { extraServiceIds: extras } : {}),
+    });
+  }
+  for (const proof of ownApi) {
+    if (out.some((p) => p.provider === proof.provider)) {
+      throw new Error(
+        `provenOneClickProviders: ${proof.provider} is in both proof ledgers; give it one home`,
+      );
+    }
+    out.push({
+      provider: proof.provider,
+      via: "own-api",
+      scope: proof.region === null ? { kind: "all" } : { kind: "region", region: proof.region },
+      firstProven: proof.date,
+    });
+  }
+  const partial = (p: ProvenOneClickProvider) => (p.scope.kind === "all" ? 0 : 1);
+  return out.sort((a, b) => partial(a) - partial(b) || a.provider.localeCompare(b.provider, "en"));
+}
 
 /* --- Freshness of a cell (T-19821, Codex review M1 + M2) ----------------------
    ONE home for how a CARRIED cell is presented. A probe that got no answer keeps

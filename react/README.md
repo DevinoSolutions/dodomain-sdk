@@ -83,15 +83,20 @@ lifecycle. Beyond forwarding the call, the hook guarantees:
 `options` is exactly the widget's
 [`ShowDoDomainOptions`](https://www.npmjs.com/package/@dodomain/connect):
 
-| Option          | Type                                    | Notes                                                                      |
-| --------------- | --------------------------------------- | -------------------------------------------------------------------------- |
-| `token`         | `string`                                | Required. Session token (`dd_sess_…`) from `POST /api/v1/sessions`.        |
-| `baseUrl`       | `string`                                | DoDomain origin. Defaults to `https://app.dodomain.io`.                    |
-| `theme`         | `"light" \| "dark"`                     | Pass the theme your page is rendering so the sheet matches it.             |
-| `onVerified`    | `(detail: { domain?: string }) => void` | Fires when the domain verifies.                                            |
-| `onClose`       | `(detail: DoDomainCloseDetail) => void` | Fires on every dismissal, with the session's last-known state.             |
-| `onError`       | `(detail: DoDomainWidgetError) => void` | Fires when the flow fails to load or reports a session error.              |
-| `loadTimeoutMs` | `number`                                | Load-handshake timeout before the embed counts as failed. Default `15000`. |
+| Option          | Type                                    | Notes                                                                                                                                                        |
+| --------------- | --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `token`         | `string`                                | Required. Session token (`dd_sess_…`) from `POST /api/v1/sessions`.                                                                                          |
+| `baseUrl`       | `string`                                | DoDomain origin. Defaults to `https://app.dodomain.io`.                                                                                                      |
+| `theme`         | `"light" \| "dark"`                     | Pass the theme your page is rendering so the sheet matches it.                                                                                               |
+| `locale`        | `string`                                | Your page's language (`"fr"`, `"de"`, `"es"`, `"pt-BR"`...), so the flow speaks it. The end user can still pick another; see the widget README's "Language". |
+| `onVerified`    | `(detail: { domain?: string }) => void` | Fires when the domain verifies.                                                                                                                              |
+| `onClose`       | `(detail: DoDomainCloseDetail) => void` | Fires on every dismissal, with the session's last-known state.                                                                                               |
+| `onError`       | `(detail: DoDomainWidgetError) => void` | Fires when the flow fails to load or reports a session error.                                                                                                |
+| `loadTimeoutMs` | `number`                                | Load-handshake timeout before the embed counts as failed. Default `15000`.                                                                                   |
+
+```tsx
+const { open } = useDoDomainConnect({ token, locale: i18n.language });
+```
 
 Returns:
 

@@ -17,6 +17,7 @@
 // `verified.test.evil.com`, `xverified.test` and any lookalike are NOT sandbox
 // names; they take the normal path (a keyless call refuses any other `.test`).
 import type { ProviderMatch } from "./detect.ts";
+import { UNKNOWN_DNS_PROVIDER_LABEL } from "./provider-brands.ts";
 import type { ExpectedRecord, VerificationResult } from "./verify-types.ts";
 
 /** What a sandbox hostname simulates. */
@@ -51,6 +52,16 @@ export const SANDBOX_DOMAINS: Readonly<Record<string, SandboxScenario>> = Object
 
 /** The reserved names, in table order (docs, error copy, tests). */
 export const SANDBOX_DOMAIN_NAMES: readonly string[] = Object.freeze(Object.keys(SANDBOX_DOMAINS));
+
+/**
+ * The reserved name that simulates `scenario`: what copy and prompts that tell
+ * a reader which name to try use, so no second place spells one.
+ */
+export function sandboxDomainFor(scenario: SandboxScenario): string {
+  const name = SANDBOX_DOMAIN_NAMES.find((candidate) => SANDBOX_DOMAINS[candidate] === scenario);
+  if (name === undefined) throw new Error(`sandbox: no reserved name simulates "${scenario}"`);
+  return name;
+}
 
 /** How long after creation a `slow.test` session starts verifying. */
 export const SANDBOX_SLOW_VERIFY_AFTER_MS = 20_000;
@@ -101,7 +112,7 @@ export function sandboxDetection(
   if (scenario === "unsupported") {
     return {
       provider: "unknown",
-      label: "your DNS provider",
+      label: UNKNOWN_DNS_PROVIDER_LABEL,
       tier: 3,
       method: "guided",
       confidence: "low",

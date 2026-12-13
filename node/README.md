@@ -34,10 +34,10 @@ const session = await dodomain.sessions.create({
   domain: "YOUR-DOMAIN.example", // your customer's domain
   records: [
     { type: "CNAME", host: "app", value: "cname.sendly.io" },
-    // Ownership TXT: keep this name and the dodomain-verify= prefix so GoDaddy and the
-    // other one-click (Domain Connect) providers can apply it; any other name falls back
-    // to guided manual setup there.
-    { type: "TXT", host: "_dodomain-challenge", value: "dodomain-verify=abc123" },
+    // Ownership TXT: put it under the CNAME host (_dodomain-challenge.app for app) and keep
+    // the dodomain-verify= prefix so GoDaddy and the other one-click (Domain Connect)
+    // providers can apply it; any other shape falls back to guided manual setup there.
+    { type: "TXT", host: "_dodomain-challenge.app", value: "dodomain-verify=abc123" },
   ],
   returnUrl: "https://dashboard.sendly.io/domains",
 });
@@ -260,6 +260,17 @@ scheme/port/trailing dot) and `records` are both required; `returnUrl` must be h
 substitute for `records`. Returns `{ id, token, expiresAt, connectUrl, records, warnings? }`.
 The return type was named `Session` before 0.5.0; that alias is still exported, marked
 `@deprecated`, and will be removed in the next major — import `ConnectSessionSummary`.
+
+`locale?` (since 0.11.0) picks the language the hosted connect page speaks to your customer:
+a BCP 47 tag such as `"fr"`, `"fr-CA"` or `"pt-BR"`. It outranks the customer's browser
+language; leave it out to follow the browser. A tag DoDomain does not know is accepted and
+stored as English, never an error, and the result's `locale` says what was stored (`"fr-CA"`
+answers `"fr"`):
+
+```ts
+const session = await dodomain.sessions.create({ domain: "customer.com", records, locale: "fr" });
+session.locale; // "fr"
+```
 
 Errors throw `DoDomainError` with `.status` and `.body`. A malformed (non-JSON) or
 schema-invalid response also throws `DoDomainError` — never a raw platform error. An API

@@ -43,7 +43,7 @@ export type {
 
 /**
  * Options for {@link useDoDomainConnect} — exactly the widget's own
- * ShowDoDomainOptions (token, baseUrl, theme, loadTimeoutMs, onVerified,
+ * ShowDoDomainOptions (token, baseUrl, theme, locale, loadTimeoutMs, onVerified,
  * onClose, onError). Callbacks may be inline arrow functions: the hook reads
  * the latest render's handlers at fire time, so they need no useCallback.
  */
@@ -88,6 +88,7 @@ export function useDoDomainConnect(options: UseDoDomainConnectOptions): UseDoDom
       baseUrl: current.baseUrl,
       loadTimeoutMs: current.loadTimeoutMs,
       theme: current.theme,
+      locale: current.locale,
       onVerified: (detail) => optionsRef.current.onVerified?.(detail),
       onError: (detail) => optionsRef.current.onError?.(detail),
       onClose: (detail) => {
