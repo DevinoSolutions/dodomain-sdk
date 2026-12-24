@@ -509,7 +509,21 @@ test("Namecheap's documented tool error codes become fixed stages, and no provid
     ],
     [{ toolError: { tool: "dns_records_get", code: "something.else" } }, "read"],
     [{ toolError: { tool: "dns_records_save", code: "business.conflict" } }, "refused"],
-    [{ toolError: { tool: "dns_records_save", code: "business.invalidArgument" } }, "write"],
+    // KB 10824: an MX while Mail Settings are not Custom MX is refused whole.
+    [{ toolError: { tool: "dns_records_save", code: "business.invalidArgument" } }, "refused"],
+    // KB 10824: the save's own re-read failed; the records may be written.
+    [
+      { toolError: { tool: "dns_records_save", code: "infrastructure.serviceUnavailable" } },
+      "write",
+    ],
+    [
+      { toolError: { tool: "dns_records_save", code: "application.outgoingRequestTimeout" } },
+      "write",
+    ],
+    [
+      { toolError: { tool: "dns_records_get", code: "application.outgoingRequestTimeout" } },
+      "unavailable",
+    ],
     [{ rpcError: { tool: "dns_records_save", code: -32602 } }, "invalid_params"],
     [{ rpcError: { tool: "dns_records_get", code: -32603 } }, "read"],
     [{ failStage: "exchange" }, "exchange"],

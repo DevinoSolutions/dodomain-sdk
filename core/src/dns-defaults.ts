@@ -39,6 +39,29 @@ export const DEFAULT_DNS_TIMEOUT_MS = 5000;
  * ceiling over the whole operation — apps/web's preflight engine does. */
 export const DEFAULT_DNS_TRIES = 2;
 
+/** Wall-clock budget for EACH server in a parallel fan-out (the DNS lookup
+ * tool, dns-lookup.ts, asks every authoritative nameserver and every public
+ * resolver at once). A server that has not answered by then is reported as
+ * timed out (ETIMEOUT) while the servers that did answer render normally, so
+ * the whole fan-out costs about this much, not the sum of its dead servers.
+ *
+ * MEASURED 2026-12-14 (Glauca HexDNS partial outage: ns1/ns2.as207960.net
+ * black-holed, ns3/ns4 answering): one Resolver pinned to the zone's NS
+ * addresses failed over a dead server at a time at DEFAULT_DNS_TIMEOUT_MS each,
+ * and the public dns-lookup page took 16-25 s. A healthy authoritative server
+ * answers in well under a second from anywhere, and a public resolver's cold
+ * recursion in a second or two (Cloudflare 1.66 s on that half-dead zone), so
+ * 4 s marks a server that is not answering, not a slow one. One try only: a
+ * c-ares retry would land after the budget, so a lost datagram shows as that
+ * one row timing out while the other servers answer. */
+export const DNS_FANOUT_BUDGET_MS = 4000;
+
+/** How many of a zone's NS names the fan-out asks (each NS name's address
+ * lookup and query run in parallel). Real zones publish 2 to 6; the cap keeps
+ * a zone that publishes dozens from turning one public tool request into
+ * dozens of outbound queries. */
+export const DNS_FANOUT_MAX_NAMESERVERS = 8;
+
 /** The engine previously delegated alias following to c-ares and exposed no
  * chain-depth limit. Explicit inspection stops after ten CNAME queries; this
  * adds a request bound without changing any existing DNS timeout or retry. */

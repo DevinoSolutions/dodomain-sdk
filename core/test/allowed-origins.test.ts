@@ -76,6 +76,29 @@ void describe("normalizeAllowedOrigin", () => {
     assert.equal(normalizeAllowedOrigin("javascript:alert(1)"), null);
   });
 
+  // DODOMAIN-WEB-48 (2026-12-07/09): an iOS Capacitor app frames the connect
+  // flow from `capacitor://localhost`, which an app that restricts embedding
+  // must be able to list.
+  void it("accepts a native web-view origin (Capacitor, Ionic, Tauri) as scheme://host, lowercased", () => {
+    assert.equal(normalizeAllowedOrigin("capacitor://localhost"), "capacitor://localhost");
+    assert.equal(normalizeAllowedOrigin("Capacitor://LocalHost/"), "capacitor://localhost");
+    assert.equal(normalizeAllowedOrigin("ionic://localhost"), "ionic://localhost");
+    assert.equal(normalizeAllowedOrigin("tauri://localhost"), "tauri://localhost");
+    assert.equal(
+      normalizeAllowedOrigin("capacitor://app.example.com"),
+      "capacitor://app.example.com",
+    );
+  });
+
+  void it("refuses a native web-view value carrying a path, port, credentials or a wildcard", () => {
+    assert.equal(normalizeAllowedOrigin("capacitor://localhost/index.html"), null);
+    assert.equal(normalizeAllowedOrigin("capacitor://localhost:8080"), null);
+    assert.equal(normalizeAllowedOrigin("capacitor://user@localhost"), null);
+    assert.equal(normalizeAllowedOrigin("capacitor://*.example.com"), null);
+    assert.equal(normalizeAllowedOrigin("capacitor://"), null);
+    assert.equal(normalizeAllowedOrigin("capacitor:localhost"), null);
+  });
+
   void it("refuses empty and whitespace-only input", () => {
     assert.equal(normalizeAllowedOrigin(""), null);
     assert.equal(normalizeAllowedOrigin("   "), null);

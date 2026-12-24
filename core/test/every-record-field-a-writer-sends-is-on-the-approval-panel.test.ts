@@ -49,6 +49,9 @@ import { spaceshipRecordItems } from "../src/spaceship.ts";
 import { gandiRrsetWrites } from "../src/gandi.ts";
 import { infomaniakRecordBodies } from "../src/infomaniak.ts";
 import { ionosRecordBodies } from "../src/ionos.ts";
+import { route53RecordSets } from "../src/route53.ts";
+import { googleCloudDnsRecordSets } from "../src/googleclouddns.ts";
+import { namecomRecordBodies } from "../src/namecom.ts";
 
 const DOMAIN = "customer.com";
 
@@ -175,6 +178,9 @@ const WRITERS: Record<Exclude<ConnectWriteTier, "manual">, (r: SessionRecord[]) 
   gandi_api_key: (records) => gandiRrsetWrites(DOMAIN, records),
   infomaniak_api_key: (records) => infomaniakRecordBodies(DOMAIN, records),
   ionos_api_key: (records) => ionosRecordBodies(DOMAIN, records),
+  route53_api_key: (records) => route53RecordSets(DOMAIN, records, DOMAIN),
+  googleclouddns_service_account: (records) => googleCloudDnsRecordSets(DOMAIN, records, DOMAIN),
+  namecom_api_key: (records) => namecomRecordBodies(DOMAIN, records),
   domain_connect: domainConnectRecipe,
 };
 
@@ -306,15 +312,69 @@ test("the TTL row shows the exact TTL each tier's writer sends, and names who ch
     assert.equal(row?.value, String(written));
     assert.match(row?.note ?? "", /already has TXT records keeps its own/);
   }
+  // Route 53 clamps to the 60..86400 window DoDomain chose inside the API's
+  // 0..2147483647, sends 300 when none is requested (TTL is required on a
+  // simple set), and an existing TXT set keeps its own TTL (route53.ts
+  // re-creates it with every old value at its old TTL).
+  for (const [requested, written] of [
+    [30, 60],
+    [9_999_999, 86_400],
+  ] as const) {
+    const record = { ...BASE.TXT, ttl: requested };
+    assert.deepEqual(ttlsIn(route53RecordSets(DOMAIN, [record], DOMAIN)), [written]);
+    const row = recordDisplayFields(record, DOMAIN, "route53_api_key").find((r) => r.key === "ttl");
+    assert.equal(row?.value, String(written));
+    assert.match(row?.note ?? "", /already has TXT records keeps its own/);
+  }
+  // Google Cloud DNS uses the same 60..86400 window (Cloud DNS publishes no
+  // bound), sends 300 when none is requested, and a TXT set we extend keeps
+  // its own TTL (googleclouddns.ts re-adds it with every old value).
+  for (const [requested, written] of [
+    [30, 60],
+    [9_999_999, 86_400],
+  ] as const) {
+    const record = { ...BASE.TXT, ttl: requested };
+    assert.deepEqual(ttlsIn(googleCloudDnsRecordSets(DOMAIN, [record], DOMAIN)), [written]);
+    const row = recordDisplayFields(record, DOMAIN, "googleclouddns_service_account").find(
+      (r) => r.key === "ttl",
+    );
+    assert.equal(row?.value, String(written));
+    assert.match(row?.note ?? "", /already has TXT records keeps its own/);
+  }
+  // name.com clamps to 300 (its own published floor) ..86400 (our ceiling)
+  // and creates each record on its own, so a TXT name that already has
+  // records keeps theirs.
+  for (const [requested, written] of [
+    [30, 300],
+    [9_999_999, 86_400],
+  ] as const) {
+    const record = { ...BASE.TXT, ttl: requested };
+    assert.deepEqual(ttlsIn(namecomRecordBodies(DOMAIN, [record])), [written]);
+    const row = recordDisplayFields(record, DOMAIN, "namecom_api_key").find((r) => r.key === "ttl");
+    assert.equal(row?.value, String(written));
+    assert.match(row?.note ?? "", /already has TXT records keeps its own/);
+  }
   // No TTL requested: a tier that sends only a requested one shows no row; a
-  // tier that writes its own still shows it, from what its writer sends.
+  // tier that writes its own still shows it, from what its writer sends,
+  // including an API that requires a TTL (Infomaniak's `unrequested`).
   const { ttl: _omitted, ...withoutTtl } = BASE.SRV;
   for (const tier of Object.keys(TIER_TTL_RULES) as ConnectWriteTier[]) {
     const row = recordDisplayFields(withoutTtl, DOMAIN, tier).find((r) => r.key === "ttl");
-    const kind = TIER_TTL_RULES[tier].kind;
-    assert.equal(row !== undefined, kind === "fixed" || kind === "domain_wide", tier);
+    const rule = TIER_TTL_RULES[tier];
+    const writesItsOwn =
+      rule.kind === "fixed" ||
+      rule.kind === "domain_wide" ||
+      (rule.kind === "clamped" && rule.unrequested !== undefined);
+    assert.equal(row !== undefined, writesItsOwn, tier);
   }
   assert.deepEqual(ttlsIn(await cloudflareBodies([withoutTtl])), [CLOUDFLARE_CREATE_TTL]);
+  const { ttl: _none, ...txtWithoutTtl } = BASE.TXT;
+  assert.deepEqual(ttlsIn(infomaniakRecordBodies(DOMAIN, [txtWithoutTtl])), [3600]);
+  assert.equal(
+    recordDisplayFields(txtWithoutTtl, DOMAIN, "infomaniak_api_key").find((r) => r.key === "ttl")
+      ?.value,
+    "3600",
+  );
 });
 
 test("an SPF keeps the TTL of the zone's own SPF it merges into, and the row says so on both tiers that merge it", async () => {

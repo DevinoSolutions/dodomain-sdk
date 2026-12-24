@@ -172,7 +172,15 @@ const NS_MAP: Array<
   { re: /\.one\.com$/i, provider: "onecom", label: "one.com", method: "guided" },
   // OVH Europe zones sit on dnsNN.ovh.net + nsNN.ovh.net, OVH Canada zones on
   // dnsNN.ovh.ca + nsNN.ovh.ca (oc.mrneon.online, resolved live 2026-11-03).
-  { re: /\bovh\.(?:net|ca)$/i, provider: "ovh", label: "OVHcloud", method: "guided" },
+  // OVHcloud's DNS anycast option, in either region, puts a zone on
+  // ns200.anycast.me + dns200.anycast.me (OVHcloud's dns_server_edit guide;
+  // which region is core ovh-region.ts's call).
+  {
+    re: /(?:\bovh\.(?:net|ca)|\.anycast\.me)$/i,
+    provider: "ovh",
+    label: "OVHcloud",
+    method: "guided",
+  },
   { re: /\bgandi\.net$/i, provider: "gandi", label: "Gandi", method: "guided" },
   // Infomaniak's customer zones sit on ns11/ns12.infomaniak.ch (resolved live
   // 2026-12-12 for swisstransfer.com); its own zones on ns1/ns2.infomaniak.ch.

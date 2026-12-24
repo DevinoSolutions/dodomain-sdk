@@ -85,6 +85,7 @@ export type {
   CheckDomainInput,
   CheckDomainResult,
   ComposedDnsRecord,
+  ConnectMechanism,
   ConnectSessionSummary,
   Connection,
   ConnectionStatus,

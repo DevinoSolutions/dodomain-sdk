@@ -10,7 +10,7 @@ import {
   OVH_API_BASES,
   OvhError,
   ovhRecordBodies,
-  ovhRegionForNameServers,
+  ovhRegionsForNameServers,
   ovhZoneAccessRules,
   ovhZoneName,
   requestOvhConsent,
@@ -60,12 +60,39 @@ test("the OVH signature follows the documented AS+CK+METHOD+URL+BODY+TSTAMP orde
 });
 
 test("an OVH zone on .ovh.ca nameservers is Canada, on .ovh.net Europe, and a mixed or foreign set is not routed", () => {
-  assert.equal(ovhRegionForNameServers(["dns10.ovh.ca", "ns10.ovh.ca."]), "ca");
-  assert.equal(ovhRegionForNameServers(["DNS10.OVH.NET", "ns10.ovh.net"]), "eu");
-  assert.equal(ovhRegionForNameServers(["dns10.ovh.ca", "ns10.ovh.net"]), null);
-  assert.equal(ovhRegionForNameServers(["dns10.ovh.ca", "ns1.cloudflare.com"]), null);
-  assert.equal(ovhRegionForNameServers([]), null);
-  assert.equal(ovhRegionForNameServers(["evilovh.ca"]), null);
+  assert.deepEqual(ovhRegionsForNameServers(["dns10.ovh.ca", "ns10.ovh.ca."]), ["ca"]);
+  assert.deepEqual(ovhRegionsForNameServers(["DNS10.OVH.NET", "ns10.ovh.net"]), ["eu"]);
+  assert.deepEqual(ovhRegionsForNameServers(["dns10.ovh.ca", "ns10.ovh.net"]), []);
+  assert.deepEqual(ovhRegionsForNameServers(["dns10.ovh.ca", "ns1.cloudflare.com"]), []);
+  assert.deepEqual(ovhRegionsForNameServers([]), []);
+  assert.deepEqual(ovhRegionsForNameServers(["evilovh.ca"]), []);
+});
+
+test("a zone only on OVH's anycast.me nameservers may be either region, Europe first", () => {
+  assert.deepEqual(ovhRegionsForNameServers(["dns200.anycast.me", "NS200.ANYCAST.ME."]), [
+    "eu",
+    "ca",
+  ]);
+});
+
+test("OVH's anycast.me nameservers beside .ovh.net ones put the zone in Europe", () => {
+  // ovhcloud.com's own set, resolved 2026-12-14.
+  assert.deepEqual(
+    ovhRegionsForNameServers([
+      "ns104.ovh.net",
+      "dns104.ovh.net",
+      "ns200.anycast.me",
+      "dns200.anycast.me",
+    ]),
+    ["eu"],
+  );
+});
+
+test("anycast.me beside a .ovh.ca, a foreign nameserver, or a look-alike suffix is not routed", () => {
+  assert.deepEqual(ovhRegionsForNameServers(["ns200.anycast.me", "ns10.ovh.ca"]), []);
+  assert.deepEqual(ovhRegionsForNameServers(["ns200.anycast.me", "ns1.cloudflare.com"]), []);
+  assert.deepEqual(ovhRegionsForNameServers(["ns200.notanycast.me.example"]), []);
+  assert.deepEqual(ovhRegionsForNameServers(["evilanycast.me"]), []);
 });
 
 test("the OVH access rules stay inside the one zone, with no registrar, account or order path", () => {

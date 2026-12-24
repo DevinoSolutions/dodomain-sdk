@@ -6,6 +6,7 @@ import { domainToASCII } from "node:url";
 import { apexOf } from "./apex.ts";
 import { emailPolicyKindOf } from "./email-records.ts";
 import {
+  type RecordType,
   allowsCoexistingValues,
   hasAddressRecordConflict,
   isHostingerWritable,
@@ -77,15 +78,28 @@ type HostingerStage =
   | "validate"
   | "write"
   | "revoke";
+/** Why a one-click was refused with the `conflict` stage: a closed set, for
+ * telemetry. Never a name, a value or a domain.
+ * - address:    the name already has an A/AAAA address that is not one we write
+ * - cname:      a CNAME would sit beside another record at the same name (or
+ *               replace a different CNAME)
+ * - policy:     the zone already has a different SPF/DMARC policy of the same kind
+ * - value:      the name has a different value on a type that cannot hold two
+ * - unreadable: an existing record could not be read with confidence */
+export type HostingerConflictReason = "address" | "cname" | "policy" | "value" | "unreadable";
+
 /** Only fixed stages and HTTP status escape the credential boundary. No response
  * body, transport exception, token, or cause is ever attached to this error. */
 export class HostingerError extends Error {
   readonly stage: HostingerStage;
   readonly status: number | undefined;
-  constructor(stage: HostingerStage, status?: number) {
+  /** Set exactly when `stage` is `conflict`. */
+  readonly conflictReason: HostingerConflictReason | undefined;
+  constructor(stage: HostingerStage, status?: number, conflictReason?: HostingerConflictReason) {
     super(`Hostinger ${stage} failed${status === undefined ? "" : ` (HTTP ${status})`}`);
     this.stage = stage;
     this.status = status;
+    this.conflictReason = conflictReason;
   }
 }
 
@@ -200,6 +214,77 @@ interface ExistingSet {
   type: string;
   /** Values of the enabled records, TXT quoting removed. */
   active: string[];
+  /** A value the customer switched off in hPanel; Hostinger refuses a
+   * single-value change to such a set (409). */
+  hasDisabled: boolean;
+}
+
+/** The address every newly bought Hostinger domain points at until its owner
+ * publishes something: Hostinger's own "parked domain" page. Read live on fresh
+ * zones 2026-12-16 and 2026-12-23. A domain forwarding may use Hostinger
+ * addresses too, so the caller also asks for one before replacing anything. */
+const HOSTINGER_PARKING_ADDRESS = "2.57.91.91";
+
+/** One record whose value goes from `from` to `to`; the rest of the zone is untouched. */
+interface ParkingReplacement {
+  name: string;
+  type: RecordType;
+  from: string;
+  to: string;
+  ttl?: number;
+}
+
+const sameTarget = (a: string, b: string) =>
+  a.trim().replace(/\.$/, "").toLowerCase() === b.trim().replace(/\.$/, "").toLowerCase();
+
+/** The requested records that take the place of Hostinger's own parking
+ * records. Only while the apex holds the parking address and nothing else that
+ * serves a site (an IPv6 address or an alias, switched on or off), and only for the two records Hostinger publishes with it: the apex A, and the
+ * `www` CNAME back to the apex. On a zone in use, `www` pointing at the apex
+ * is the customer's live site, so it is never replaced there. */
+function parkingReplacements(
+  domain: string,
+  records: SessionRecord[],
+  existing: ExistingSet[],
+  zone: string,
+): Map<SessionRecord, ParkingReplacement> {
+  const replacements = new Map<SessionRecord, ParkingReplacement>();
+  const only = (name: string, type: string): string | null => {
+    const values = existing.filter((s) => s.name === name && s.type === type);
+    const [set] = values;
+    return values.length === 1 && set!.active.length === 1 && !set!.hasDisabled
+      ? set!.active[0]!
+      : null;
+  };
+  if (only("@", "A") !== HOSTINGER_PARKING_ADDRESS) return replacements;
+  if (existing.some((s) => s.name === "@" && ["AAAA", "ALIAS", "CNAME"].includes(s.type)))
+    return replacements;
+  // The apex goes last: it is what marks the zone as parked, so a retry after a
+  // half-finished run still recognises it.
+  for (const [name, type] of [
+    ["www", "CNAME"],
+    ["@", "A"],
+  ] as const) {
+    const wanted = records.filter(
+      (r) =>
+        r.type === type &&
+        zoneRelativeName(domainToASCII(fqdnFor(r.host, domain)).toLowerCase(), zone) === name,
+    );
+    const from = only(name, type);
+    // Several requested values, or one that is already there: the ordinary path.
+    if (wanted.length !== 1 || from === null) continue;
+    const [record] = wanted;
+    if (type === "CNAME" && !sameTarget(from, zone)) continue;
+    if (recordAnswerMatches(type, record!.value, from, undefined)) continue;
+    replacements.set(record!, {
+      name,
+      type,
+      from,
+      to: record!.value,
+      ...(record!.ttl === undefined ? {} : { ttl: record!.ttl }),
+    });
+  }
+  return replacements;
 }
 
 /** A zone record name in the form our own record names take, or null when it
@@ -223,23 +308,31 @@ function existingTxtValue(raw: string): string | null {
   return [...value.matchAll(TXT_STRING)].map((m) => m[1]!.replace(/\\(["\\])/g, "$1")).join("");
 }
 
-// TODO(scope): Hostinger's real zone GET shape and the TXT format it stores
-// on write are unproven until a live write against a Hostinger zone. Until
-// then every plausible spelling is normalized here, and a name or value that
+// The zone GET shape is documented (developers.hostinger.com OpenAPI, read
+// 2026-12-14: DNS.V1.Zone.RecordCollection = [{name, ttl, type, records:
+// [{content, is_disabled}]}]) and pinned by test/hostinger-contract.test.ts.
+// TODO(scope): the documents do not say how a TXT value is stored (the single-
+// record PATCH only says quotes around TXT values are "optional" when matching),
+// whether a CNAME/MX target written WITHOUT a trailing dot is read as absolute
+// (the documented examples all end in "."), or whether the OAuth bearer from
+// auth.hostinger.com is accepted at developers.hostinger.com at all (auth.md
+// lists only four auth-host routes that take it). Until a live write proves
+// them, every plausible spelling is normalized here, and a name or value that
 // still cannot be read refuses the one-click (conflict, then guided setup).
 function normalizeZone(sets: z.infer<typeof zZone>, zone: string): ExistingSet[] {
   return sets.map((set) => {
     const name = existingName(set.name, zone);
     const type = set.type.trim().toUpperCase();
-    if (name === null || !/^[A-Z0-9]+$/.test(type)) throw new HostingerError("conflict");
+    if (name === null || !/^[A-Z0-9]+$/.test(type))
+      throw new HostingerError("conflict", undefined, "unreadable");
     const active = set.records
       .filter((r) => !r.is_disabled)
       .map((r) => {
         const value = type === "TXT" ? existingTxtValue(r.content) : r.content.trim();
-        if (value === null) throw new HostingerError("conflict");
+        if (value === null) throw new HostingerError("conflict", undefined, "unreadable");
         return value;
       });
-    return { name, type, active };
+    return { name, type, active, hasDisabled: active.length < set.records.length };
   });
 }
 
@@ -346,7 +439,15 @@ export async function applyHostingerRecords(
       await json("read", await request("read", zoneUrl, { headers })),
     );
     if (!current.success) throw new HostingerError("read");
-    const existing = normalizeZone(current.data, zone);
+    const published = normalizeZone(current.data, zone);
+    // Hostinger's own parking records are not the customer's: the requested
+    // record takes their place, so they are no conflict. Every rule below still
+    // applies to the rest of the zone.
+    const parking = parkingReplacements(domain, input.records, published, zone);
+    const parked = new Set([...parking.values()].map((r) => `${r.name}:${r.type}`));
+    const existing = published.filter((set) => !parked.has(`${set.name}:${set.type}`));
+    if (parking.size > 0 && (await hasForwarding()))
+      throw new HostingerError("conflict", undefined, "address");
     if (
       hasAddressRecordConflict(
         input.records.map((record) => ({
@@ -359,7 +460,7 @@ export async function applyHostingerRecords(
         ),
       )
     )
-      throw new HostingerError("conflict");
+      throw new HostingerError("conflict", undefined, "address");
     // Appending an incompatible address/mail route or a second SPF policy is
     // unsafe even with overwrite:false. Leave it visible for guided resolution.
     const recordsToWrite: SessionRecord[] = [];
@@ -372,38 +473,88 @@ export async function applyHostingerRecords(
         recordAnswerMatches(record.type, record.value, value, record.priority);
       const policy = record.type === "TXT" ? emailPolicyKindOf(record.value) : null;
       let alreadyPresent = false;
-      for (const set of existing) {
+      // Every published set, parking included: a parked `www` CNAME still rules
+      // out another type at `www`. Only its own replacement is exempt.
+      for (const set of published) {
         if (set.name !== name || !set.active.length) continue;
+        if (parking.has(record) && set.type === record.type) continue;
         if (set.type !== record.type) {
-          if (set.type === "CNAME" || record.type === "CNAME") throw new HostingerError("conflict");
+          if (set.type === "CNAME" || record.type === "CNAME")
+            throw new HostingerError("conflict", undefined, "cname");
           continue;
         }
         const conflicting = set.active.some((value) => !matches(value));
         alreadyPresent ||= set.active.some(matches);
+        if (conflicting && !allowsCoexistingValues(record.type))
+          throw new HostingerError(
+            "conflict",
+            undefined,
+            record.type === "CNAME" ? "cname" : "value",
+          );
         if (
           conflicting &&
-          (!allowsCoexistingValues(record.type) ||
-            (policy !== null &&
-              set.active.some((value) => emailPolicyKindOf(value) === policy && !matches(value))))
+          policy !== null &&
+          set.active.some((value) => emailPolicyKindOf(value) === policy && !matches(value))
         )
-          throw new HostingerError("conflict");
+          throw new HostingerError("conflict", undefined, "policy");
       }
-      if (!alreadyPresent) recordsToWrite.push(record);
+      if (!alreadyPresent && !parking.has(record)) recordsToWrite.push(record);
     }
-    if (recordsToWrite.length === 0) return;
-    const body = hostingerZoneBody(
-      domain,
-      recordsToWrite,
-      zone,
-      new Set(existing.map((set) => `${set.name}:${set.type}`)),
-    );
-    await request("validate", `${zoneUrl}/validate`, {
-      method: "POST",
-      headers,
-      body: JSON.stringify(body),
-    });
-    if (input.expiresAt.getTime() <= Date.now()) throw new HostingerError("write");
-    await request("write", zoneUrl, { method: "PUT", headers, body: JSON.stringify(body) });
+    if (recordsToWrite.length > 0) await append(recordsToWrite);
+    // Last, so a refused append leaves the parked domain exactly as it was.
+    for (const change of parking.values()) await replaceParking(change);
+
+    async function append(records: SessionRecord[]): Promise<void> {
+      const body = hostingerZoneBody(
+        domain,
+        records,
+        zone!,
+        new Set(published.map((set) => `${set.name}:${set.type}`)),
+      );
+      await request("validate", `${zoneUrl}/validate`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(body),
+      });
+      if (input.expiresAt.getTime() <= Date.now()) throw new HostingerError("write");
+      await request("write", zoneUrl, { method: "PUT", headers, body: JSON.stringify(body) });
+    }
+
+    /** A forwarding is a redirect the customer set up, and Hostinger points the
+     * apex at its own servers for it. Documented: 404 means there is none. Any
+     * other failure stops here, before anything is written. */
+    async function hasForwarding(): Promise<boolean> {
+      try {
+        await request(
+          "read",
+          `${HOSTINGER_API_ORIGIN}/api/domains/v1/forwarding/${encodeURIComponent(zone!)}`,
+          { headers },
+        );
+        return true;
+      } catch (error) {
+        if (error instanceof HostingerError && error.status === 404) return false;
+        throw error;
+      }
+    }
+
+    /** Hostinger finds the one record by its current value. 404 (that value is
+     * gone) and 409 (a switched-off value beside it) change nothing and mean the
+     * zone is no longer the one we read. Hostinger's read and write are not
+     * atomic, so an edit in the same instant can still be overwritten. */
+    async function replaceParking({ from, to, ...record }: ParkingReplacement): Promise<void> {
+      if (input.expiresAt.getTime() <= Date.now()) throw new HostingerError("write");
+      try {
+        await request("write", `${zoneUrl}/records`, {
+          method: "PATCH",
+          headers,
+          body: JSON.stringify({ ...record, content: from, new_content: to }),
+        });
+      } catch (error) {
+        if (error instanceof HostingerError && (error.status === 404 || error.status === 409))
+          throw new HostingerError("conflict", error.status, "value");
+        throw error;
+      }
+    }
   }
 
   let settled: { ok: true } | { ok: false; error: Error };

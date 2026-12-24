@@ -2,7 +2,12 @@ import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 
 import { DOMAIN_CONNECT_TEMPLATES } from "../src/domain-connect-templates.ts";
-import { oneClickAvailableFor, templateOneClickCoverage } from "../src/one-click.ts";
+import {
+  oneClickAvailableFor,
+  oneClickMechanismFor,
+  templateOneClickCoverage,
+  type OneClickMechanism,
+} from "../src/one-click.ts";
 import type { TemplateProbeOutcome } from "../src/schemas.ts";
 
 // The verdict behind "is one-click available here?" — the preflight headline
@@ -150,5 +155,88 @@ describe("oneClickAvailableFor counts a provider's own one-click API integration
       }),
       true,
     );
+  });
+});
+
+describe("oneClickMechanismFor names WHICH one-click, null exactly when oneClickAvailableFor says no", () => {
+  // Prod 2026-12-17: a Hostinger domain answered `tier: 3, method: "guided",
+  // oneClickAvailable: true` on domains/check, and nothing on the wire named
+  // the Hostinger one-click. `oneClickVia` is this function's answer.
+  const NOT_PROBED = templates({ probed: false, reason: "not_tier_2" });
+
+  test("a Hostinger domain (tier 3) with its integration on is hostinger_oauth", () => {
+    assert.equal(
+      oneClickMechanismFor({ tier: 3, templates: NOT_PROBED, ownApiMechanism: "hostinger_oauth" }),
+      "hostinger_oauth",
+    );
+  });
+
+  test("tier 1 is Cloudflare OAuth and tier 2 with a served template is Domain Connect", () => {
+    assert.equal(
+      oneClickMechanismFor({ tier: 1, templates: NOT_PROBED, ownApiMechanism: null }),
+      "cloudflare_oauth",
+    );
+    assert.equal(
+      oneClickMechanismFor({
+        tier: 2,
+        templates: templates(NOT_SERVED, { "custom-subdomain-cname": SERVED }),
+        ownApiMechanism: null,
+      }),
+      "domain_connect",
+    );
+  });
+
+  test("an IONOS-like tier 2 that serves no template but has its own API key integration names the integration", () => {
+    assert.equal(
+      oneClickMechanismFor({
+        tier: 2,
+        templates: templates(NOT_SERVED),
+        ownApiMechanism: "ionos_api_key",
+      }),
+      "ionos_api_key",
+    );
+  });
+
+  test("no one-click is null: tier 3 without an integration, tier 2 serving nothing, tier 2 unprobed", () => {
+    assert.equal(
+      oneClickMechanismFor({ tier: 3, templates: templates(SERVED), ownApiMechanism: null }),
+      null,
+    );
+    assert.equal(
+      oneClickMechanismFor({ tier: 2, templates: templates(NOT_SERVED), ownApiMechanism: null }),
+      null,
+    );
+    assert.equal(
+      oneClickMechanismFor({
+        tier: 2,
+        templates: templates({ probed: false, reason: "probe_failed" }),
+        ownApiMechanism: null,
+      }),
+      null,
+    );
+  });
+
+  test("it agrees with oneClickAvailableFor on every tier, probe state and integration state", () => {
+    const probeStates = [
+      templates(SERVED),
+      templates(NOT_SERVED),
+      templates(NOT_SERVED, { "domain-verification": SERVED }),
+      templates({ probed: false, reason: "flag_off" }),
+      NOT_PROBED,
+    ];
+    const integrations: (OneClickMechanism | null)[] = [null, "porkbun_dns_connect"];
+    for (const tier of [1, 2, 3] as const) {
+      for (const probed of probeStates) {
+        for (const ownApiMechanism of integrations) {
+          const available = oneClickAvailableFor({
+            tier,
+            templates: probed,
+            ownApiOneClickEnabled: ownApiMechanism !== null,
+          });
+          const via = oneClickMechanismFor({ tier, templates: probed, ownApiMechanism });
+          assert.equal(via !== null, available, `tier ${tier}, integration ${ownApiMechanism}`);
+        }
+      }
+    }
   });
 });

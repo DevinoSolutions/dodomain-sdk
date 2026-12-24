@@ -6,7 +6,7 @@
 // nothing here reaches dist or the published d.ts.
 
 import type { verifyWebhook as coreVerifyWebhook } from "@dodomain/core/webhook";
-import type { SessionRecord } from "@dodomain/core/records";
+import type { ConnectWriteTier, SessionRecord } from "@dodomain/core/records";
 import type {
   zCheckDomainInput,
   zCreateKeylessSessionInput,
@@ -41,6 +41,7 @@ import type { z } from "zod";
 import type {
   CheckDomainInput,
   CheckDomainResult,
+  ConnectMechanism,
   ConnectSessionSummary,
   Connection,
   CreateKeylessSessionInput,
@@ -131,4 +132,8 @@ export type SchemaParityPins = [
   Expect<MutuallyAssignable<KeylessAllowance, CoreKeylessAllowance>>,
   Expect<MutuallyAssignable<KeylessConnectSessionSummary, CoreKeylessSessionResponse>>,
   Expect<MutuallyAssignable<KeylessStatus, CoreKeylessStatusResponse>>,
+  // Connect mechanism (0.12.0): the vocabulary of `completedVia` on the
+  // session read and `oneClickVia` on the pre-flight, pinned whole so a new
+  // one-click integration cannot reach the wire without reaching the SDK.
+  Expect<MutuallyAssignable<ConnectMechanism, ConnectWriteTier>>,
 ];

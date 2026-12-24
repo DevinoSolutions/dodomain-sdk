@@ -10,8 +10,19 @@
 //     registration (an OPERATOR step, scripts/namecheap-register-oauth-client.mjs);
 //   - scopes openid, offline_access, mcp.namecheap.com, mcp.namecheap.com.read,
 //     mcp.namecheap.com.write.
+// WALL (probed 2026-12-15, T-22248): Namecheap's "open" registration endpoint
+// hands EVERY registrant the same shared public client id (one
+// client_id whatever client_name or redirect_uris are sent), and its authorize
+// endpoint only accepts that client's allow-listed redirects (loopback,
+// claude.ai, chatgpt.com): https://app.dodomain.io/api/v1/namecheap/callback
+// is refused (redirect to /sso/error) while the same request with a loopback
+// redirect reaches the Namecheap login. So this flow cannot run in prod until
+// Namecheap allow-lists our callback or issues us a client of our own
+// (asked partners@namecheap.com 2026-12-03, no answer). It stays dark: no
+// NAMECHEAP_OAUTH_CLIENT_ID is set anywhere.
 // The tool surface comes from Namecheap's own public "Namecheap MCP Tools
-// Reference" (knowledgebase article 10824, 2026-10-20): `dns_records_get`
+// Reference" (knowledgebase article 10824, 2026-10-20, re-read 2026-12-15 as
+// updated 2026-12-07; pinned by test/namecheap-contract.test.ts): `dns_records_get`
 // (read), `dns_records_save` (adds records or updates the TTL of existing ones:
 // an upsert, NEVER a whole-zone replace like the classic setHosts) and
 // `dns_records_delete`, beside account tools that register domains (spends
@@ -600,6 +611,7 @@ const TOOL_ERROR_CODES = [
   "business.invalidArgument",
   "business.conflict",
   "infrastructure.serviceUnavailable",
+  "application.outgoingRequestTimeout",
   "infrastructure.unhandled",
 ] as const;
 type ToolErrorCode = (typeof TOOL_ERROR_CODES)[number];
@@ -626,11 +638,22 @@ function toolErrorCode(result: Record<string, unknown>): ToolErrorCode | null {
 function stageForToolError(stage: "read" | "write", code: ToolErrorCode | null): NamecheapStage {
   if (code === "application.forbidden") return "forbidden";
   if (code === "application.request.tooManyRequests") return "rate_limited";
-  if (code === "infrastructure.serviceUnavailable") return "unavailable";
   if (code === "business.notFound") return "not_in_account";
-  if (stage === "read" && code === "business.invalidArgument") return "not_namecheap_dns";
-  if (stage === "write" && code === "business.conflict") return "refused";
-  return stage;
+  if (stage === "read") {
+    if (code === "infrastructure.serviceUnavailable") return "unavailable";
+    if (code === "application.outgoingRequestTimeout") return "unavailable";
+    if (code === "business.invalidArgument") return "not_namecheap_dns";
+    return "read";
+  }
+  // The save re-reads the zone itself; when THAT re-read fails Namecheap
+  // answers serviceUnavailable or outgoingRequestTimeout although the records
+  // may be written (KB 10824): the outcome is unknown, so it is `write` and
+  // the shared DNS verification decides, never "Namecheap is unavailable".
+  // An MX while Mail Settings are not Custom MX is refused before anything is
+  // written with business.invalidArgument (KB 10824): the customer's own
+  // situation, like business.conflict.
+  if (code === "business.conflict" || code === "business.invalidArgument") return "refused";
+  return "write";
 }
 
 /** JSON-RPC "invalid params": Namecheap answers it for a tool the grant does

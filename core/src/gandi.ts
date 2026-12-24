@@ -145,8 +145,10 @@ function normalizeDomain(domain: string): string {
 /** A TXT value in RFC 1035 presentation form: one or more double-quoted
  * <character-string>s of at most 255 characters, with `"` and `\` escaped. The
  * docs' own TXT bodies send it this way (`"\"v=spf1 include:_mailcust.gandi.net
- * ?all\""`). TODO(scope): T-26866: unproven live; whether LiveDNS also splits a
- * long unquoted value itself is undocumented, so we always send the split form. */
+ * ?all\""`; api.gandi.net/docs/livedns/, read 2026-12-14), pinned by
+ * test/gandi-contract.test.ts. TODO(scope): T-26866: whether LiveDNS also
+ * splits a long unquoted value itself is not documented, so we always send the
+ * split form (255-octet character-strings). */
 export function gandiTxtValue(value: string): string {
   const chunks: string[] = [];
   for (let start = 0; start < value.length; start += TXT_CHUNK)
@@ -280,11 +282,13 @@ export function readGandiTxtValue(raw: string): string | null {
   return out;
 }
 
-// TODO(scope): T-26866: the zone GET's real value spelling (trailing dots, TXT
-// quoting, relative vs fully qualified names) is unproven until a live read
-// against a LiveDNS zone; we own none. Every plausible spelling is normalized
-// here, and a name or value that still cannot be read refuses the apply
-// ("unreadable", then guided setup) instead of guessing.
+// The documented zone shape (api.gandi.net/docs/livedns/, read 2026-12-14:
+// zone-relative `rrset_name` with "@" for the apex, CNAME and MX values with a
+// trailing dot, TXT values as quoted strings) is pinned by
+// test/gandi-contract.test.ts against the docs' own list and snapshot examples.
+// Any other plausible spelling is normalized here too, and a name or value that
+// still cannot be read refuses the apply ("unreadable", then guided setup)
+// instead of guessing.
 function normalizeExisting(item: unknown, zone: string): GandiExistingRecord[] {
   const base = zExistingRrset.safeParse(item);
   if (!base.success) throw new GandiError("unreadable");
@@ -424,10 +428,11 @@ export type GandiApplyOutcome = { ok: true; written: number } | { ok: false; err
  * Writes go one RRset at a time. Once one has landed, any later failure is the
  * terminal `write` stage (the zone may be partly updated), never a retryable one.
  *
- * TODO(scope): T-26866: unproven live. No sandbox or production LiveDNS zone
- * has been written through this function yet (a Gandi sandbox account is an
- * owner step); every request and response shape here is read from the
- * reference and pinned by mocked tests only.
+ * Every request and response shape here is read from the reference and pinned,
+ * with the docs' own example bodies as fixtures, by test/gandi-contract.test.ts
+ * (MOCK transport). No sandbox or production LiveDNS zone has been written
+ * through this function live (a Gandi sandbox account is an owner step);
+ * scripts/provider-smoke/gandi.mjs is the opt-in read-only live check.
  *
  * No persistence, logging or telemetry belongs inside this function, and the
  * credential is never retried, refreshed or kept.

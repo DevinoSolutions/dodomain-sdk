@@ -646,7 +646,15 @@ export const DOMAIN_CONNECT_TEMPLATES = [
         value: { kind: "whole", variable: "acmeTarget" },
         optional: true,
       },
-      { ...VERIFICATION_TXT_SHAPE, optional: true },
+      // `verification`, not `token`: GoDaddy reserves `token` (see the -v2
+      // section below), and `website` is not merged anywhere yet, so it can
+      // carry the right name from its first version instead of needing a
+      // sibling later.
+      {
+        ...VERIFICATION_TXT_SHAPE,
+        value: { ...VERIFICATION_TXT_SHAPE.value, variable: "verification" },
+        optional: true,
+      },
     ],
   },
   // Third-party ownership tokens at the root, one group per FIXED vendor
@@ -831,8 +839,9 @@ function templateVariant(
 const TOKEN_TO_VERIFICATION: Readonly<Record<string, string>> = { token: "verification" };
 
 /** Every DNS-provider sibling, each the in-code twin of its own JSON file in
- * docs/domain-connect/templates/ (never submitted to Domain-Connect/Templates:
- * a sibling is onboarded directly by the provider that needs it). */
+ * docs/domain-connect/templates/. The three were merged into the public
+ * Domain-Connect/Templates registry as #2949 (2026-11-09); only the providers
+ * listed in TEMPLATE_VARIANTS_BY_DNS_PROVIDER are ever sent one. */
 export const DOMAIN_CONNECT_TEMPLATE_VARIANTS: readonly DomainConnectTemplateVariant[] = [
   templateVariant("domain-verification", "domain-verification-v2", TOKEN_TO_VERIFICATION),
   templateVariant(
@@ -842,6 +851,22 @@ export const DOMAIN_CONNECT_TEMPLATE_VARIANTS: readonly DomainConnectTemplateVar
   ),
   templateVariant("apex-a-with-verification", "apex-a-with-verification-v2", TOKEN_TO_VERIFICATION),
 ];
+
+/**
+ * How many DoDomain templates the public Domain-Connect/Templates registry
+ * holds, derived from the two lists above so a public count can never be a
+ * hand-typed number: every template that is not `prepared` (the core set plus
+ * the extras) and every `-v2` sibling. Checked against the registry's
+ * `dodomain.io.*.json` files on 2026-12-14: 6 services + 3 variants = 9 files
+ * (domain-connect-templates.test.ts pins the pair, so a new template or
+ * sibling re-checks the registry).
+ */
+export const REGISTRY_TEMPLATE_COUNTS: Readonly<{ services: number; variants: number }> = {
+  services: (DOMAIN_CONNECT_TEMPLATES as readonly DomainConnectTemplate[]).filter(
+    (template) => template.prepared !== true,
+  ).length,
+  variants: DOMAIN_CONNECT_TEMPLATE_VARIANTS.length,
+};
 
 /**
  * THE one home for "which template does THIS DNS provider get instead of the

@@ -25,9 +25,10 @@ import {
   isAddressRecordType,
   recordAnswerMatches,
   srvAnswer,
+  type AddressRecordType,
   type LookupRecordType,
 } from "./record-capabilities.ts";
-import type { ExpectedRecord, VerificationResult } from "./verify-types.ts";
+import type { AddressRecordValue, ExpectedRecord, VerificationResult } from "./verify-types.ts";
 import { defaultParentNs, nearestZoneCut, zoneNameServers, type ZoneNsDeps } from "./zone-walk.ts";
 
 // The bounded DNS defaults applied to BOTH resolvers built below (the public
@@ -169,7 +170,18 @@ function withDeadline(
  */
 export type AuthoritativeResolution =
   /** the zone's nameservers were resolved; record queries go straight to them. */
-  | { kind: "resolver"; resolver: DnsResolver }
+  | {
+      kind: "resolver";
+      resolver: DnsResolver;
+      /**
+       * Every NS name considered, in NS order, with its address (or the code of
+       * the address lookup that failed). Filled by the default builder; an
+       * injected builder may leave it out. The DNS lookup tool (dns-lookup.ts)
+       * reads it to ask each nameserver separately and in parallel, so one dead
+       * server costs one bounded budget instead of stalling the failover.
+       */
+      servers?: AuthoritativeServer[];
+    }
   /**
    * the apex NS query was ANSWERED and the zone has no nameservers: NXDOMAIN /
    * NODATA, or an empty answer (some resolvers return one instead of throwing,
@@ -181,6 +193,16 @@ export type AuthoritativeResolution =
   | { kind: "ns_error"; code: string }
   /** nameservers exist by name, but none of them resolved to an address. */
   | { kind: "ns_unresolvable" };
+
+/** One of a zone's nameservers: its NS name and first IPv4 address, or the code of the failed address lookup. */
+interface AuthoritativeServer {
+  host: string;
+  address: string | null;
+  error?: string;
+}
+
+/** How many NS names verification pins its authoritative resolver to (the first ones, in NS order). */
+const VERIFY_NS_LIMIT = 3;
 
 // Resolve `zone`'s authoritative nameservers (via the injected `resolver`, so
 // tests can pin the NS→A walk deterministically), then build a DnsResolver
@@ -198,6 +220,7 @@ async function authoritativeResolverFor(
   timeoutMs: number,
   tries: number,
   nsDeps: Pick<ZoneNsDeps, "parentNs" | "onNsTrace"> = {},
+  nsLimit: number = VERIFY_NS_LIMIT,
 ): Promise<AuthoritativeResolution> {
   let ns: string[];
   try {
@@ -214,21 +237,36 @@ async function authoritativeResolverFor(
       : { kind: "ns_error", code };
   }
   if (!ns.length) return { kind: "ns_absent", code: NODATA };
-  const ips: string[] = [];
-  for (const host of ns.slice(0, 3)) {
-    try {
-      const a = await resolver.resolve4(host);
-      if (a[0]) ips.push(a[0]);
-    } catch {
-      // One unresolvable NS name doesn't sink the zone — the others may still
-      // answer. "None of them resolved" is reported as ns_unresolvable below,
-      // so the failure never disappears silently.
-    }
-  }
+  // The address lookups run in PARALLEL (they used to run one after another,
+  // so each slow NS name added a whole bounded query: on 2026-12-14 the A
+  // lookups for two of Glauca's four NS names took ~4 s each through a
+  // recursive resolver). Same names, same order, same addresses as before;
+  // only the wall time changes.
+  const servers: AuthoritativeServer[] = await Promise.all(
+    ns.slice(0, Math.max(nsLimit, VERIFY_NS_LIMIT)).map(async (host) => {
+      try {
+        const a = await resolver.resolve4(host);
+        return a[0] ? { host, address: a[0] } : { host, address: null, error: NODATA };
+      } catch (e) {
+        // One unresolvable NS name doesn't sink the zone — the others may still
+        // answer. "None of them resolved" is reported as ns_unresolvable below,
+        // so the failure never disappears silently.
+        return { host, address: null, error: (e as NodeJS.ErrnoException)?.code ?? "UNKNOWN" };
+      }
+    }),
+  );
+  // The pinned resolver keeps verification's set: the first VERIFY_NS_LIMIT
+  // names that resolved. A caller asking for more names (the lookup tool) still
+  // gets every one in `servers`, and the pin falls back to those only when none
+  // of the first names resolved.
+  const pinned = servers.slice(0, VERIFY_NS_LIMIT).flatMap((s) => (s.address ? [s.address] : []));
+  const ips = pinned.length
+    ? pinned
+    : servers.flatMap((s) => (s.address ? [s.address] : [])).slice(0, VERIFY_NS_LIMIT);
   if (!ips.length) return { kind: "ns_unresolvable" };
   const r = boundedResolver(timeoutMs, tries);
   r.setServers(ips);
-  return { kind: "resolver", resolver: r };
+  return { kind: "resolver", resolver: r, servers: servers.slice(0, nsLimit) };
 }
 
 export interface VerifyDeps {
@@ -248,6 +286,14 @@ export interface VerifyDeps {
   dnsTimeoutMs?: number;
   /** DNS retry count before giving up on a nameserver (both default resolvers). Default 2. */
   dnsTries?: number;
+  /**
+   * How many of the zone's NS names the default authoritative builder resolves
+   * and reports in `servers`. Default 3 (VERIFY_NS_LIMIT), which is also the
+   * set verification's pinned resolver uses whatever this says; the DNS lookup
+   * tool raises it so it can ask every nameserver. Ignored by an injected
+   * `authoritativeResolverFor`.
+   */
+  authoritativeNsLimit?: number;
   /**
    * The caller's whole-operation deadline. `dnsTimeoutMs`/`dnsTries` bound ONE
    * query, and a run asks many one after another, so a caller that must answer
@@ -492,10 +538,17 @@ export async function resolveZoneAuthority(
   const buildAuthoritative =
     deps.authoritativeResolverFor ??
     ((zone, r) =>
-      authoritativeResolverFor(zone, r, timeoutMs, tries, {
-        ...(parentNs ? { parentNs } : {}),
-        ...(deps.onNsTrace ? { onNsTrace: deps.onNsTrace } : {}),
-      }));
+      authoritativeResolverFor(
+        zone,
+        r,
+        timeoutMs,
+        tries,
+        {
+          ...(parentNs ? { parentNs } : {}),
+          ...(deps.onNsTrace ? { onNsTrace: deps.onNsTrace } : {}),
+        },
+        deps.authoritativeNsLimit,
+      ));
   const zone = deps.zone ?? (await owningZoneOf(fqdn, publicResolver));
   const built = await buildAuthoritative(zone, publicResolver);
   // The zone-pinned resolver answers to the same deadline; only one core built
@@ -503,7 +556,7 @@ export async function resolveZoneAuthority(
   const authoritative: AuthoritativeResolution =
     built.kind === "resolver"
       ? {
-          kind: "resolver",
+          ...built,
           resolver: withDeadline(
             built.resolver,
             deps.signal,
@@ -565,9 +618,11 @@ async function verifyRecordInBatch(
 
   let publicError = publicOutcome.kind === "error" ? publicOutcome.code : undefined;
   let addressConflict = false;
+  let conflictingAddresses: AddressRecordValue[] = [];
   let addressCheckError: string | undefined;
   if (isAddressRecordType(rec.type) && onAuth && auth.kind === "resolver") {
-    const otherType = rec.type === "A" ? "AAAA" : "A";
+    const family: AddressRecordType = rec.type;
+    const otherType: AddressRecordType = family === "A" ? "AAAA" : "A";
     const [otherAuth, otherPublic] = await Promise.all([
       lookupRecordAnswers(auth.resolver, rec.fqdn, otherType),
       lookupRecordAnswers(resolver, rec.fqdn, otherType),
@@ -588,6 +643,21 @@ async function verifyRecordInBatch(
         })),
       ]);
     addressConflict = conflicts(authoritativeFound, otherAuth);
+    // The unrequested members themselves, read off the zone's OWN nameservers:
+    // what the person has to delete (typically a registrar parking address or
+    // a previous host), so the page can name it instead of saying "retry".
+    if (addressConflict) {
+      const published: AddressRecordValue[] = [
+        ...authoritativeFound.map((value) => ({ type: family, value })),
+        ...(otherAuth.kind === "records" ? otherAuth.records : []).map((value) => ({
+          type: otherType,
+          value,
+        })),
+      ];
+      conflictingAddresses = published.filter((p) =>
+        hasAddressRecordConflict(wanted, [{ name, type: p.type, value: p.value }]),
+      );
+    }
     addressCheckError = otherAuth.kind === "error" ? otherAuth.code : undefined;
     onAuth = !addressConflict && addressCheckError === undefined;
     onPublic = onPublic && otherPublic.kind !== "error" && !conflicts(publicFound, otherPublic);
@@ -648,6 +718,7 @@ async function verifyRecordInBatch(
     outcome,
     ...(authoritativeError !== undefined ? { authoritativeError } : {}),
     ...(publicError !== undefined ? { publicError } : {}),
+    ...(conflictingAddresses.length > 0 ? { conflictingAddresses } : {}),
   };
 }
 

@@ -25,6 +25,7 @@ const SESSION: IntegratorSession = {
   status: "pending",
   tier: 2,
   detectedProvider: "cloudflare",
+  completedVia: null,
   connectionId: null,
   createdAt: "2026-08-19T08:00:00.000Z",
   expiresAt: "2026-08-20T08:00:00.000Z",
@@ -243,6 +244,7 @@ const CHECK_RESULT = {
     steps: ["Open the DNS tab", "Add the record"],
   },
   oneClickAvailable: true,
+  oneClickVia: "cloudflare_oauth" as const,
 };
 
 test("domains.check POSTs the domain to /api/v1/domains/check and returns the pre-flight verdict", async () => {

@@ -24,6 +24,7 @@
 
 import { COVERAGE_EXCLUDED_SERVICE_IDS } from "./domain-connect-templates.ts";
 import type { Tier } from "./detect.ts";
+import type { ConnectWriteTier } from "./record-capabilities.ts";
 import type { TemplateProbeOutcome } from "./schemas.ts";
 
 /**
@@ -81,8 +82,43 @@ export function oneClickAvailableFor(result: {
   ownApiOneClickEnabled: boolean;
 }): boolean {
   if (result.ownApiOneClickEnabled) return true;
-  if (result.tier === 1) return true;
-  if (result.tier === 3) return false;
-  const coverage = templateOneClickCoverage(result.templates);
-  return coverage === "all" || coverage === "some";
+  return detectedOneClickMechanism(result.tier, result.templates) !== null;
+}
+
+/** A one-click connect mechanism: every `ConnectWriteTier` except `manual`. */
+export type OneClickMechanism = Exclude<ConnectWriteTier, "manual">;
+
+/**
+ * WHICH one-click a domain gets, the same verdict as `oneClickAvailableFor`
+ * spelled as the mechanism instead of a yes/no: `null` exactly when that
+ * function answers `false`. POST /api/v1/domains/check publishes it as
+ * `oneClickVia`, because `tier` is the detection route and says 3 "guided" for
+ * every own-API provider (Hostinger, Porkbun, ...) that DoDomain nonetheless
+ * connects in one click (prod 2026-12-17: a Hostinger domain answered
+ * `tier: 3, method: "guided", oneClickAvailable: true`).
+ *
+ * The own-API integration wins, as in `oneClickAvailableFor` (IONOS detects at
+ * tier 2, serves no template, and connects through its own API key); then tier
+ * 1 is Cloudflare OAuth; then tier 2 with at least one served template is
+ * Domain Connect.
+ */
+export function oneClickMechanismFor(result: {
+  tier: Tier;
+  templates: Record<string, TemplateProbeOutcome>;
+  /** The detected provider's own one-click integration when it is enabled
+   *  here, else `null`. Required for the same reason as `ownApiOneClickEnabled`. */
+  ownApiMechanism: OneClickMechanism | null;
+}): OneClickMechanism | null {
+  return result.ownApiMechanism ?? detectedOneClickMechanism(result.tier, result.templates);
+}
+
+/** The one-click the detected tier alone gives, without an own-API integration. */
+function detectedOneClickMechanism(
+  tier: Tier,
+  templates: Record<string, TemplateProbeOutcome>,
+): OneClickMechanism | null {
+  if (tier === 1) return "cloudflare_oauth";
+  if (tier === 3) return null;
+  const coverage = templateOneClickCoverage(templates);
+  return coverage === "all" || coverage === "some" ? "domain_connect" : null;
 }

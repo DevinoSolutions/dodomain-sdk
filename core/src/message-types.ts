@@ -104,6 +104,18 @@ export const LOCALE_PARAM = "locale";
 // set on the page's URL by the switcher, it outranks every other source.
 export const LANG_PARAM = "lang";
 
+// ── The hand-over: a frame address without the session ────────────────────
+// A widget may open `${base}/connect/${EMBED_START_SEGMENT}?<the params above>`
+// instead of putting the token in the frame's address. That page posts
+// EMBED_ASK_MESSAGE to its parent; the widget answers THAT window, at
+// DoDomain's own origin only, with `{ type: EMBED_LINK_MESSAGE, token }`, and
+// the frame moves on to `/connect/<token>` by itself
+// (apps/web/src/lib/embed-start-document.ts). Kept out of MESSAGE_TYPES: those
+// are what the flow tells the embedder, and none of them carries a token.
+export const EMBED_START_SEGMENT = "start";
+export const EMBED_ASK_MESSAGE = "dodomain:start";
+export const EMBED_LINK_MESSAGE = "dodomain:link";
+
 // Hand-written (not `z.infer<typeof zDoDomainMessage>`, unlike before the
 // split — that schema now lives in messages.ts, which imports zod, and this
 // file must not). messages.ts's zDoDomainMessage is annotated

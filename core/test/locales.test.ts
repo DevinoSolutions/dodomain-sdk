@@ -6,6 +6,7 @@ import { test } from "node:test";
 
 import {
   DEFAULT_LOCALE,
+  LANGUAGE_NAMES,
   LOCALES,
   isLocale,
   matchLocale,
@@ -83,4 +84,10 @@ test("an explicit locale the surface lacks falls through to the browser, then En
     negotiateLocale({ explicit: "garbage!!", acceptLanguage: null, available: CONNECT }),
     "en",
   );
+});
+
+test("every locale has its own name, written in that language, for the language pickers", () => {
+  assert.deepEqual(Object.keys(LANGUAGE_NAMES).sort(), [...LOCALES].sort());
+  assert.equal(LANGUAGE_NAMES.fr, "Français");
+  assert.equal(LANGUAGE_NAMES["pt-BR"], "Português (Brasil)");
 });

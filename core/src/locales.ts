@@ -20,6 +20,19 @@ export const LOCALES = ["en", "es", "fr", "de", "pt-BR"] as const;
 export type Locale = (typeof LOCALES)[number];
 export const DEFAULT_LOCALE = "en" satisfies Locale;
 
+/**
+ * Each locale's name in its own language, for every language picker (the
+ * marketing site's "Also in" links, the app's switcher): a reader looks for
+ * the name of their language, not our word for it.
+ */
+export const LANGUAGE_NAMES: Record<Locale, string> = {
+  en: "English",
+  es: "Español",
+  fr: "Français",
+  de: "Deutsch",
+  "pt-BR": "Português (Brasil)",
+};
+
 /** Longest tag we look at (RFC 5646 §4.4.1 recommends 35); longer is ignored. */
 const MAX_TAG_LENGTH = 35;
 

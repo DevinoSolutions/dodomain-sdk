@@ -261,9 +261,29 @@ export const PROVEN_APPLIES: ReadonlyArray<{
    consent, the records written by the provider's API and verified on a zone
    DoDomain controls. `integration` is the OWN_API_ONE_CLICK key; `region` is
    set when the proof covers zones in one API region only. `evidence` points at
-   the ledger that carries the proof records. Spaceship is NOT here: it is a
-   pasted-API-key flow, not a one-click consent. Hostinger, Namecheap and
-   Dynadot are dark in prod with no live write, so they are not here either. */
+   the ledger that carries the proof records.
+
+   `basis` says what the entry stands on:
+     live_apply         a real apply on a zone DoDomain controls (the bar above);
+     provider_contract  switched on in prod by owner order (Aladdin 2026-12-14:
+                        "switch ON every one-click provider that is built", with
+                        no test domain bought), its whole write path driven in
+                        CI against the provider's OWN documented HTTP shapes
+                        (packages/core/test/<provider>-contract.test.ts, every
+                        fixture cited to the provider's API docs), and every
+                        failure tagged in Sentry by provider and stage
+                        (apps/web lib/one-click-telemetry.ts), so a shape the
+                        docs got wrong is seen the first time a customer hits it.
+   Both are presented the same way publicly. Spaceship joined on 2026-12-15
+   (owner rule "built means live": it had been live in prod with a real apply
+   since 2026-11-10 yet stayed out of this ledger, so no public page named it).
+   Namecheap is NOT here: its registration endpoint hands every registrant one
+   shared client whose authorize endpoint refuses our callback (probed
+   2026-12-15, core namecheap.ts), so it stays dark until Namecheap allow-lists
+   the callback, the one recorded exception in
+   scripts/ci/provider-off-exceptions.json. The nightly provider-off watch
+   (scripts/ci/provider-off-watch.mjs) fails when any other built provider is
+   switched off in prod. */
 export type OwnApiProofRegion = "ca";
 
 export const PROVEN_OWN_API_APPLIES: ReadonlyArray<{
@@ -271,6 +291,7 @@ export const PROVEN_OWN_API_APPLIES: ReadonlyArray<{
   integration: string;
   date: string;
   region: OwnApiProofRegion | null;
+  basis: "live_apply" | "provider_contract";
   evidence: string;
   note: string;
 }> = [
@@ -279,6 +300,7 @@ export const PROVEN_OWN_API_APPLIES: ReadonlyArray<{
     integration: "porkbun",
     date: "2026-10-30",
     region: null,
+    basis: "live_apply",
     evidence:
       "T-10494; guides/connect-porkbun-domain-one-click; core porkbun.ts (dev proof 2026-10-29)",
     note: "Porkbun DNS Connect live in prod: approve and deny both proven on prod; the dev proof applied SRV and CAA exactly as sent and both verified.",
@@ -288,6 +310,7 @@ export const PROVEN_OWN_API_APPLIES: ReadonlyArray<{
     integration: "digitalocean",
     date: "2026-11-06",
     region: null,
+    basis: "live_apply",
     evidence: "T-9671; RUNBOOK.md DigitalOcean section (doprod1 + dob7a/dob7b proof records)",
     note: "OAuth public client, records written through the v2 DNS API on do.mrneon.online and verified; repeated on the same zone 2026-11-22.",
   },
@@ -296,6 +319,7 @@ export const PROVEN_OWN_API_APPLIES: ReadonlyArray<{
     integration: "netlify",
     date: "2026-11-21",
     region: null,
+    basis: "live_apply",
     evidence: "T-20432; apps/web lib/netlify.ts",
     note: "Proven end to end on prod on nf.mrneon.online: token exchange, records written, revoke, then the shared DNS check connected.",
   },
@@ -303,9 +327,101 @@ export const PROVEN_OWN_API_APPLIES: ReadonlyArray<{
     provider: "OVHcloud",
     integration: "ovh",
     date: "2026-11-11",
-    region: "ca",
-    evidence: "T-6776; apps/web lib/ovh.ts; RUNBOOK.md OVHcloud section",
-    note: "Consent, write, refresh, revoke and verify proven with the Canada application key on a zone on *.ovh.ca nameservers; the refusal path proven on prod the same day. Europe has no application key, so EU zones stay guided.",
+    region: null,
+    basis: "live_apply",
+    evidence:
+      "T-6776; apps/web lib/ovh.ts; RUNBOOK.md OVHcloud section; packages/core/test/ovh-eu-contract.test.ts",
+    note: "Consent, write, refresh, revoke and verify proven with the Canada application key on a zone on *.ovh.ca nameservers; the refusal path proven on prod the same day. Europe (OVH Europe API, *.ovh.net zones) runs the same adapter with the EU application key, its API pinned by the EU contract suite (2026-12-14).",
+  },
+  {
+    provider: "Hostinger",
+    integration: "hostinger",
+    date: "2026-12-14",
+    region: null,
+    basis: "provider_contract",
+    evidence:
+      "packages/core/test/hostinger-contract.test.ts; apps/web lib/hostinger-flow.ts; RUNBOOK.md one-click provider failures",
+    note: "Hostinger OAuth (PKCE public client) and the DNS API: token exchange, portfolio and zone reads, validate and write, revoke, every documented refusal.",
+  },
+  {
+    provider: "IONOS",
+    integration: "ionos",
+    date: "2026-12-14",
+    region: null,
+    basis: "provider_contract",
+    evidence:
+      "packages/core/test/ionos-contract.test.ts; apps/web lib/ionos-flow.ts; RUNBOOK.md one-click provider failures",
+    note: "The IONOS DNS API with the customer's own API key: zone lookup, one-record creates that never replace a record, every documented refusal.",
+  },
+  {
+    provider: "Gandi",
+    integration: "gandi",
+    date: "2026-12-14",
+    region: null,
+    basis: "provider_contract",
+    evidence:
+      "packages/core/test/gandi-contract.test.ts; apps/web lib/gandi-flow.ts; RUNBOOK.md one-click provider failures",
+    note: "Gandi LiveDNS with the customer's Personal Access Token: RRset appends that keep every existing value, every documented refusal.",
+  },
+  {
+    provider: "Infomaniak",
+    integration: "infomaniak",
+    date: "2026-12-14",
+    region: null,
+    basis: "provider_contract",
+    evidence:
+      "packages/core/test/infomaniak-contract.test.ts; apps/web lib/infomaniak-flow.ts; RUNBOOK.md one-click provider failures",
+    note: "The Infomaniak DNS API with the customer's own API token: creates only, never an overwrite, every documented refusal.",
+  },
+  {
+    provider: "Dynadot",
+    integration: "dynadot",
+    date: "2026-12-15",
+    region: null,
+    basis: "provider_contract",
+    evidence:
+      "packages/core/test/dynadot-contract.test.ts; apps/web lib/dynadot-flow.ts; RUNBOOK.md one-click provider failures",
+    note: "Dynadot OAuth (PKCE public client) and its MCP server: the records read, one add-mode write that never replaces the zone, every documented refusal (Email Settings, rate limit, MCP switched off).",
+  },
+  {
+    provider: "Spaceship",
+    integration: "spaceship",
+    date: "2026-11-10",
+    region: null,
+    basis: "live_apply",
+    evidence:
+      "T-9672; ssprod1.dodomaintest.shop (A + _dodomain-challenge TXT); apps/web lib/spaceship-flow.ts; core spaceship.ts",
+    note: "The customer's own Spaceship API key and secret (domains:read, dnsrecords:read, dnsrecords:write), used for one request: domain lookup, zone read, one PUT with Spaceship's conflict checker on that adds and never deletes. Proven on dev 2026-11-06 (ssdev1) and on prod 2026-11-10 (ssprod1), both verified on launch1/launch2.spaceship.net.",
+  },
+  {
+    provider: "AWS Route 53",
+    integration: "route53",
+    date: "2026-12-15",
+    region: null,
+    basis: "provider_contract",
+    evidence:
+      "packages/core/test/route53-contract.test.ts + route53-sigv4.test.ts (AWS SigV4 test suite); apps/web lib/route53-flow.ts; RUNBOOK.md one-click provider failures",
+    note: "The Route 53 API with the customer's own IAM access key: SigV4 signing held to AWS's published test vectors, the public hosted zone matched to the live delegation, one atomic change batch that never replaces an existing value, every documented refusal.",
+  },
+  {
+    provider: "Google Cloud DNS",
+    integration: "googleclouddns",
+    date: "2026-12-15",
+    region: null,
+    basis: "provider_contract",
+    evidence:
+      "packages/core/test/googleclouddns-contract.test.ts (Cloud DNS v1 REST reference + OAuth 2.0 service-account guide + RFC 7515 RS256 example); apps/web lib/googleclouddns-flow.ts; RUNBOOK.md one-click provider failures",
+    note: "Cloud DNS v1 with the customer's own service-account key (a self-signed RS256 JWT exchanged at Google's token endpoint for a one-request bearer token): the public managed zone whose name servers are the live delegation, the record sets at every name we write read first, ONE atomic Change that only adds (plus the exact old copy of a TXT set it extends), a bounded wait for done, every documented refusal mapped to a fixed outcome; MOCK transport, no live zone yet.",
+  },
+  {
+    provider: "Name.com",
+    integration: "namecom",
+    date: "2026-12-15",
+    region: null,
+    basis: "provider_contract",
+    evidence:
+      "packages/core/test/namecom-contract.test.ts (Core API OpenAPI 1.37.0 + v4 reference examples); apps/web lib/namecom-flow.ts; RUNBOOK.md one-click provider failures",
+    note: "The name.com Core API with the customer's own API username and token (HTTP Basic): the domain read from the account, every record page read, create-only writes one record at a time that never update or delete an existing record, every documented refusal.",
   },
 ];
 

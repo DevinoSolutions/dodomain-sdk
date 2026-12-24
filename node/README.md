@@ -175,8 +175,9 @@ session.records; // the composed fqdns DoDomain verifies, not the raw echo
 ```ts
 // Which provider, which zone, which connect flow — without creating a session.
 const check = await dodomain.domains.check({ domain: "app.YOUR-DOMAIN.example" });
-check.tier; // 1 = Cloudflare one-click · 2 = Domain Connect · 3 = manual
-check.oneClickAvailable; // false on tier 2 when the provider serves none of our templates (e.g. IONOS); true for Porkbun at tier 3
+check.tier; // the detection route: 1 = Cloudflare · 2 = speaks Domain Connect · 3 = guided
+check.oneClickAvailable; // the answer: false on tier 2 when the provider serves none of our templates (e.g. IONOS); true for Hostinger or Porkbun at tier 3
+check.oneClickVia; // which one-click: "cloudflare_oauth", "domain_connect", "hostinger_oauth", ...; null when oneClickAvailable is false
 check.guide.steps; // what to tell the user if it comes to manual records
 ```
 
@@ -353,7 +354,8 @@ The apps this credential can see. A secret key sees exactly its own app; an OAut
 
 `input`: `{ domain }`. Stateless pre-flight — provider, owning zone, connect tier and flow, whether one-click is
 actually available there (`oneClickAvailable`: `tier: 2` alone only means the provider speaks
-Domain Connect), and the manual guide — without creating a session. Nothing is persisted; available on every plan.
+Domain Connect, and a provider DoDomain connects through its own API, such as Hostinger, is `tier: 3`),
+which one-click that is (`oneClickVia`, 0.12.0+), and the manual guide — without creating a session. Nothing is persisted; available on every plan.
 
 ### `dodomain.webhookEndpoints.list() → Promise<ListWebhookEndpointsResult>`
 
@@ -408,7 +410,7 @@ Verifies the `t=<unixMs>,v1=<hex hmac>` signature DoDomain sends with every webh
 `DnsRecordType` = `"A" | "AAAA" | "CNAME" | "TXT" | "MX" | "SRV" | "CAA" | "NS"` (NS below the zone apex only).
 `DnsRecord` = `{ type, host, value, priority?, ttl?, weight?, port?, flags?, tag? }`: MX needs `priority`; SRV needs `priority`, `weight`, `port` (its `value` is the target host); CAA needs `flags` and `tag` (`issue` | `issuewild` | `iodef`; its `value` is the property value).
 `Connection` = `{ id, appId, sessionId, domain, fqdn, recordFqdns, status, verifiedAt, lastCheckedAt, brokenAt, disconnectedAt, createdAt }`.
-`IntegratorSession` = `{ id, appId, domain, records, recipe, status, tier, detectedProvider, connectionId, createdAt, expiresAt, expired }`.
+`IntegratorSession` = `{ id, appId, domain, records, recipe, status, tier, detectedProvider, completedVia, connectionId, createdAt, expiresAt, expired, tlsIssuanceAdvisories }`. `tier` is the detection route; `completedVia` (0.12.0+) is how a `verified` session actually connected (`"hostinger_oauth"`, `"manual"`, ...), `null` before that.
 `WebhookEndpoint` = `{ id, appId, url, createdAt, pausedAt }`; `WebhookEndpointWithSecret` adds the
 show-once `secret`.
 `RotateSecretKeyResult` = `{ appId, publicKey, secretKey, rotatedAt }`.

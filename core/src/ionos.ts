@@ -51,8 +51,8 @@ export interface IonosCredentials {
 // so the record approval shows the TTL this writer sends (writtenTtl).
 const REQUEST_TIMEOUT_MS = 10_000;
 // Every `content` this module sends is printable ASCII.
-// TODO(scope): T-27105: IONOS's maximum for `content` is unproven live; 4096
-// is a conservative bound, not a published one.
+// TODO(scope): T-27105: the OpenAPI document (read 2026-12-14) states no
+// maximum for `content`; 4096 is a conservative bound, not a published one.
 const CONTENT_VALUE = /^[\x20-\x7E]{1,4096}$/;
 
 /**
@@ -134,11 +134,20 @@ const sameBody = (a: IonosRecordBody, b: IonosRecordBody) =>
  * verification compares values, never TTLs. Duplicate requests collapse to one
  * body.
  *
- * TODO(scope): T-27105: the content spelling is unproven live. CNAME and MX
- * content goes without a trailing dot and TXT unquoted (the field is the
- * record value, not a master-file line, and the API's own examples send bare
- * values); a live create against a real IONOS zone must confirm both before
- * the flag is turned on.
+ * The documented part (the `record` schema's keys name/type/content/ttl/prio,
+ * the full record name, MX priority in `prio`, create bodies as an array) is
+ * pinned by test/ionos-contract.test.ts against the OpenAPI document's own
+ * examples (developer.hosting.ionos.com/assets/kms-swagger-specs/dns.yaml,
+ * read 2026-12-14).
+ *
+ * TODO(scope): T-27105: the document's examples show an A record and a CAA
+ * rdata string only, so the spelling of CNAME, MX and TXT `content` is not
+ * settled by it. CNAME and MX content goes without a trailing dot and TXT
+ * unquoted (the field is the record value, not a master-file line). A live
+ * create against a real IONOS zone confirms it; until then a wrong spelling
+ * cannot pass silently: the flow verifies every record against the
+ * authoritative nameservers and a mismatch reaches Sentry tagged
+ * provider=ionos stage=verify (RUNBOOK.md 5.1).
  */
 export function ionosRecordBodies(
   domain: string,
@@ -283,11 +292,14 @@ export function readIonosTxtValue(raw: string): string | null {
   return out;
 }
 
-// TODO(scope): T-27105: the zone GET's real spelling (full vs relative names,
-// trailing dots, TXT quoting, whether MX `content` ever carries the priority)
-// is unproven until a live read against an IONOS zone; we own none. Every
-// plausible spelling is normalized here, and a name or value that still cannot
-// be read refuses the apply ("unreadable", then guided setup) instead of guessing.
+// The zone GET's documented shape (`customer-zone` and `record-response`,
+// OpenAPI document read 2026-12-14: full record names, integer `prio`, boolean
+// `disabled`) is pinned by test/ionos-contract.test.ts. The document shows no
+// TXT or MX record, so trailing dots, TXT quoting and whether MX `content`
+// ever carries the priority are not settled by it (the open item on the record
+// bodies). Every plausible spelling is normalized here, and a name or value
+// that still cannot be read refuses the apply ("unreadable", then guided
+// setup) instead of guessing.
 function normalizeExisting(item: unknown, zone: string): IonosExistingRecord {
   const base = zExistingRecord.safeParse(item);
   if (!base.success) throw new IonosError("unreadable");
@@ -421,9 +433,11 @@ export type IonosApplyOutcome = { ok: true; written: number } | { ok: false; err
  * updated), never a retryable one. A full Amazon SES set (seven records) costs
  * two reads and seven writes, far inside IONOS's 1200 requests per key per hour.
  *
- * TODO(scope): T-27105: unproven live. No IONOS zone has been written through
- * this function yet (no IONOS account exists); every request and response
- * shape here is read from the OpenAPI document and pinned by MOCK tests only.
+ * Every request and response shape here is read from the OpenAPI document and
+ * pinned, with the document's own example bodies as fixtures, by
+ * test/ionos-contract.test.ts (MOCK transport). No IONOS zone has been written
+ * through this function live (no IONOS account exists);
+ * scripts/provider-smoke/ionos.mjs is the opt-in read-only live check.
  *
  * No persistence, logging or telemetry belongs inside this function, and the
  * credential is never retried, refreshed or kept.

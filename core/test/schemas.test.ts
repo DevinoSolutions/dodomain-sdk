@@ -299,6 +299,7 @@ test("zPublicSession accepts the exact GET /sessions/:token server payload, null
     detectedProvider: null,
     returnUrl: null,
     expiresAt: new Date().toISOString(),
+    completedVia: null,
   };
   assert.deepEqual(zPublicSession.parse(payload), payload);
 });
@@ -761,6 +762,7 @@ test("zCheckDomainResponse accepts the route payload for both discovery outcomes
     guide: guideFor("godaddy", "feastables.com"),
     // GoDaddy speaks Domain Connect and serves none of our templates.
     oneClickAvailable: false,
+    oneClickVia: null,
   };
   assert.equal(
     zCheckDomainResponse.safeParse({
@@ -877,6 +879,7 @@ const integratorSession = {
   status: "verifying",
   tier: 3,
   detectedProvider: "cloudflare",
+  completedVia: null,
   connectionId: null,
   createdAt: "2026-08-16T09:00:00.000Z",
   expiresAt: "2026-08-17T09:00:00.000Z",
@@ -930,4 +933,77 @@ test("zIntegratorSession carries COMPOSED records (fqdn), not the raw request ec
 test("zIntegratorSession names the connection once one exists, so a session.completed receiver can reach the connections API without a second lookup", () => {
   const parsed = zIntegratorSession.parse({ ...integratorSession, connectionId: "conn_1" });
   assert.equal(parsed.connectionId, "conn_1");
+});
+
+// ── Connect mechanism beside the detected tier (2026-12-19) ─────────────────
+// Prod 2026-12-17: a Hostinger domain read `tier: 3, method: "guided"` on
+// domains/check and `tier: 3` on the session its Hostinger one-click completed.
+// `tier` stays the detection route; these two fields name the one-click.
+
+test("zCheckDomainResponse carries oneClickVia: a one-click mechanism or null, never manual, never missing", () => {
+  const hostinger = {
+    domain: "proof1.example.shop",
+    zone: "example.shop",
+    provider: "hostinger",
+    label: "Hostinger",
+    tier: 3,
+    method: "guided",
+    confidence: "high",
+    nameServers: ["ns1.dns-parking.com", "ns2.dns-parking.com"],
+    domainConnect: { discovered: false },
+    guide: guideFor("hostinger", "example.shop"),
+    oneClickAvailable: true,
+    oneClickVia: "hostinger_oauth",
+  };
+  const parsed = zCheckDomainResponse.parse(hostinger);
+  assert.equal(parsed.tier, 3, "the detection route is unchanged");
+  assert.equal(parsed.oneClickVia, "hostinger_oauth");
+  assert.equal(
+    zCheckDomainResponse.safeParse({ ...hostinger, oneClickAvailable: false, oneClickVia: null })
+      .success,
+    true,
+  );
+  assert.equal(
+    zCheckDomainResponse.safeParse({ ...hostinger, oneClickVia: "manual" }).success,
+    false,
+  );
+  assert.equal(
+    zCheckDomainResponse.safeParse({ ...hostinger, oneClickVia: "carrier_pigeon" }).success,
+    false,
+  );
+  const withoutVia: Record<string, unknown> = { ...hostinger };
+  delete withoutVia.oneClickVia;
+  assert.equal(zCheckDomainResponse.safeParse(withoutVia).success, false);
+});
+
+test("both session read shapes carry completedVia: null before verify, a mechanism or manual after", () => {
+  const publicSession = {
+    id: "cuid123",
+    domain: "proof1.example.shop",
+    records: [{ type: "TXT", host: "@", value: "dodomain-verify=abc" }],
+    recipe: null,
+    status: "verified",
+    tier: 3,
+    detectedProvider: "Hostinger",
+    returnUrl: null,
+    expiresAt: new Date().toISOString(),
+    completedVia: "hostinger_oauth",
+  };
+  assert.equal(zPublicSession.parse(publicSession).completedVia, "hostinger_oauth");
+  assert.equal(
+    zPublicSession.parse({ ...publicSession, completedVia: "manual" }).completedVia,
+    "manual",
+  );
+  assert.equal(zPublicSession.parse({ ...publicSession, completedVia: null }).completedVia, null);
+  assert.equal(
+    zPublicSession.safeParse({ ...publicSession, completedVia: "tier1" }).success,
+    false,
+  );
+  assert.equal(
+    zIntegratorSession.parse({ ...integratorSession, completedVia: "hostinger_oauth" })
+      .completedVia,
+    "hostinger_oauth",
+  );
+  const { completedVia: _dropped, ...withoutCompletedVia } = integratorSession;
+  assert.equal(zIntegratorSession.safeParse(withoutCompletedVia).success, false);
 });

@@ -243,7 +243,7 @@ test("a site with its wildcard, ACME challenge CNAME and ownership TXT compiles 
     ipv6a: "2001:db8::10",
     wildcardTarget: "edge.host.example",
     acmeTarget: "acme.host.example",
-    token: "tok",
+    verification: "tok",
   });
 });
 

@@ -635,6 +635,18 @@ test("OVH Canada NS (dnsNN.ovh.ca + nsNN.ovh.ca) → OVHcloud, tier 3 guided, ne
   assert.equal(m.tier, 3);
 });
 
+test("OVH anycast NS (ns200 + dns200.anycast.me) → OVHcloud, tier 3 guided, never unknown", async () => {
+  // OVHcloud's DNS anycast option servers (its dns_server_edit guide); a new
+  // zone on our OVH Europe account was assigned ns200.anycast.me 2026-12-14.
+  const m = await detectProvider("x.example.com", {
+    resolveNs: nsReturning(["ns200.anycast.me", "dns200.anycast.me"]),
+    discover: discoverThrows,
+  });
+  assert.equal(m.provider, "ovh");
+  assert.equal(m.label, "OVHcloud");
+  assert.equal(m.tier, 3);
+});
+
 test("Gandi LiveDNS NS → tier 3 guided", async () => {
   const m = await detectProvider("x.example.com", {
     resolveNs: nsReturning(["ns-154-a.gandi.net", "ns-232-b.gandi.net"]),

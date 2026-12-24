@@ -146,6 +146,7 @@ function keylessSession(withKey: boolean, used = 0): Response {
       allowance: { limit: 10, used, open: 1, remaining: 9 - used },
       claimUrl: `https://app.dodomain.io/claim/keyless#${KEY}`,
       unlock: "Create a free account and claim this app for 50 verified connections a month.",
+      nextStep: `Give the person this app is for this link to keep it: https://app.dodomain.io/claim/keyless#${KEY}`,
       docs: "https://dodomain.io/docs/getting-started#keyless-start",
     },
   });
@@ -181,6 +182,7 @@ function scriptedKeylessApi(overrides: { onProof?: (proof: string) => Response }
         allowance: { limit: 10, used: 1, open: 0, remaining: 9 },
         claimUrl: `https://app.dodomain.io/claim/keyless#${KEY}`,
         unlock: "Create a free account and claim this app.",
+        nextStep: `Give the person this app is for this link to keep it: https://app.dodomain.io/claim/keyless#${KEY}`,
         docs: "https://dodomain.io/docs/getting-started#keyless-start",
         createdAt: "2026-11-16T09:00:00.000Z",
         lastUsedAt: null,

@@ -5,6 +5,7 @@
 // never could: the 2026-12-03 home page missed Porkbun, DigitalOcean, Netlify
 // and OVHcloud), and refuse a provider recorded in both ledgers.
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
 import { test } from "node:test";
 
 import {
@@ -77,13 +78,22 @@ test("a provider recorded in both proof ledgers is refused loudly", () => {
 test("full-coverage providers come before partial ones, alphabetical within each group", () => {
   const names = provenOneClickProviders().map((p) => p.provider);
   assert.deepEqual(names, [
+    "AWS Route 53",
     "Cloudflare",
     "DigitalOcean",
+    "Dynadot",
+    "Gandi",
     "Glauca",
     "GoDaddy",
+    "Google Cloud DNS",
+    "Hostinger",
+    "Infomaniak",
+    "IONOS",
+    "Name.com",
     "Netlify",
-    "Porkbun",
     "OVHcloud",
+    "Porkbun",
+    "Spaceship",
     "Vercel",
   ]);
 });
@@ -104,18 +114,59 @@ test("every own-API proof is dated and points at its evidence", () => {
   }
 });
 
-test("Spaceship's pasted-key flow is never counted as a proven one-click", () => {
-  assert.ok(!provenOneClickProviders().some((p) => p.provider === "Spaceship"));
+// Owner rule "built means live" (Aladdin 2026-12-15): Spaceship's pasted-key
+// connect has been live in prod with a real apply since 2026-11-10 (T-9672), so
+// it is a whole one-click integration like the other pasted-key hosts (IONOS,
+// Gandi, Infomaniak). This test used to assert the opposite.
+test("Spaceship's pasted-key flow is a whole one-click integration on its live prod apply", () => {
+  const entry = provenOneClickProviders().find((p) => p.provider === "Spaceship");
+  assert.deepEqual(entry?.via, "own-api");
+  assert.deepEqual(entry?.scope, { kind: "all" });
+  const ledger = PROVEN_OWN_API_APPLIES.find((p) => p.provider === "Spaceship");
+  assert.equal(ledger?.basis, "live_apply");
+  assert.equal(ledger?.integration, "spaceship");
 });
 
-test("Gandi's pasted-token flow is never counted as a proven one-click", () => {
-  assert.ok(!provenOneClickProviders().some((p) => p.provider === "Gandi"));
+test("Hostinger, IONOS, Gandi, Infomaniak, Dynadot, AWS Route 53, Google Cloud DNS and Name.com are listed as whole one-click integrations on their provider contract suites", () => {
+  for (const provider of [
+    "Hostinger",
+    "IONOS",
+    "Gandi",
+    "Infomaniak",
+    "Dynadot",
+    "AWS Route 53",
+    "Google Cloud DNS",
+    "Name.com",
+  ]) {
+    const entry = provenOneClickProviders().find((p) => p.provider === provider);
+    assert.deepEqual(entry?.via, "own-api", provider);
+    assert.deepEqual(entry?.scope, { kind: "all" }, provider);
+    const ledger = PROVEN_OWN_API_APPLIES.find((p) => p.provider === provider);
+    assert.equal(ledger?.basis, "provider_contract", provider);
+  }
 });
 
-test("Infomaniak's pasted-token flow is never counted as a proven one-click", () => {
-  assert.ok(!provenOneClickProviders().some((p) => p.provider === "Infomaniak"));
+test("every provider_contract entry names a contract suite that exists on disk", () => {
+  const contract = PROVEN_OWN_API_APPLIES.filter((p) => p.basis === "provider_contract");
+  assert.ok(contract.length > 0);
+  for (const entry of contract) {
+    const suite = `packages/core/test/${entry.integration}-contract.test.ts`;
+    assert.ok(entry.evidence.includes(suite), `${entry.provider} evidence names ${suite}`);
+    assert.ok(
+      existsSync(new URL(`./${entry.integration}-contract.test.ts`, import.meta.url)),
+      `${suite} exists`,
+    );
+  }
 });
 
-test("IONOS's pasted-key flow is never counted as a proven one-click", () => {
-  assert.ok(!provenOneClickProviders().some((p) => p.provider === "IONOS"));
+test("OVHcloud is one click for Canada and Europe zones alike, Canada live-applied and Europe on its contract suite", () => {
+  const ovh = provenOneClickProviders().find((p) => p.provider === "OVHcloud");
+  assert.deepEqual(ovh?.scope, { kind: "all" });
+  const ledger = PROVEN_OWN_API_APPLIES.find((p) => p.provider === "OVHcloud");
+  assert.ok(ledger?.evidence.includes("packages/core/test/ovh-eu-contract.test.ts"));
+  assert.ok(existsSync(new URL("./ovh-eu-contract.test.ts", import.meta.url)));
+});
+
+test("Namecheap stays off the public claim while its authorize endpoint refuses our callback (T-22248)", () => {
+  assert.ok(!provenOneClickProviders().some((p) => p.provider === "Namecheap"));
 });

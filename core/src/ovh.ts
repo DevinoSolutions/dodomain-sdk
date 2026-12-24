@@ -31,7 +31,7 @@ import { z } from "./zod-runtime.ts";
 
 import type { OvhRegion } from "./ovh-region.ts";
 
-export { OVH_REGIONS, ovhRegionForNameServers, type OvhRegion } from "./ovh-region.ts";
+export { OVH_REGIONS, ovhRegionsForNameServers, type OvhRegion } from "./ovh-region.ts";
 
 export const OVH_API_BASES: Readonly<Record<OvhRegion, string>> = {
   ca: "https://ca.api.ovh.com/1.0",
@@ -150,7 +150,10 @@ export class OvhError extends Error {
   }
 }
 
-const REVOKED_MESSAGE = /credential is not valid/i;
+// python-ovh (ovh/client.py) tells a bad consumer key apart by the body's
+// `errorCode` INVALID_CREDENTIAL, not by wording; the 2026-10-30 spike saw the
+// text "This credential is not valid". Either one marks a revoked key.
+const REVOKED_MESSAGE = /credential is not valid|INVALID_CREDENTIAL/i;
 
 /** HTTP errors carry only fixed stages and statuses. A 403 body is read only to
  * tell a revoked consumer key apart; the text itself never leaves. */
@@ -498,8 +501,13 @@ export async function applyOvhRecords(
       for (const id of ids.data) {
         const row = zOvhRecord.safeParse(await signed("read", "GET", `${recordPath}/${id}`));
         if (!row.success) throw new OvhError("read");
-        const type = row.data.fieldType.trim().toUpperCase();
-        if (!/^[A-Z0-9]+$/.test(type)) throw new OvhError("conflict");
+        const rawType = row.data.fieldType.trim().toUpperCase();
+        if (!/^[A-Z0-9]+$/.test(rawType)) throw new OvhError("conflict");
+        // domain.zone.RecordTypeEnum (eu.api.ovh.com/1.0/domain.json) lists SPF,
+        // DKIM and DMARC beside TXT: a zone may hold its email policies as typed
+        // records. They are TXT policies for our conflict checks, so a second
+        // DMARC or SPF is refused instead of being appended as plain TXT.
+        const type = ["SPF", "DKIM", "DMARC"].includes(rawType) ? "TXT" : rawType;
         let value: string | null = row.data.target.trim();
         let priority: number | undefined;
         if (type === "TXT") value = existingTxtValue(row.data.target);

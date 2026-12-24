@@ -20,7 +20,13 @@ import {
   type DomainConnectServiceId,
 } from "./domain-connect-templates.ts";
 import type { ProviderGuide } from "./guides.ts";
-import { LOOKUP_RECORD_TYPES, missingRecordFields, RECORD_TYPES } from "./record-capabilities.ts";
+import {
+  ADDRESS_RECORD_TYPES,
+  CONNECT_WRITE_TIERS,
+  LOOKUP_RECORD_TYPES,
+  missingRecordFields,
+  RECORD_TYPES,
+} from "./record-capabilities.ts";
 import type { CompiledRecipe } from "./recipes.ts";
 import { CONNECT_SESSION_MODES } from "./sandbox.ts";
 import {
@@ -382,6 +388,9 @@ const zKeylessBlock = z.object({
   claimUrl: z.string().min(1),
   /** One sentence on what claiming unlocks. */
   unlock: z.string().min(1),
+  /** What to do next, with the claim link in it: give the link to the person
+   * the app is for (never to an end customer). Written for an agent to relay. */
+  nextStep: z.string().min(1),
   docs: z.string().min(1),
 });
 
@@ -399,6 +408,7 @@ export const zKeylessStatusResponse = z.object({
   allowance: zKeylessAllowance,
   claimUrl: z.string().min(1),
   unlock: z.string().min(1),
+  nextStep: z.string().min(1),
   docs: z.string().min(1),
   createdAt: z.iso.datetime(),
   lastUsedAt: z.iso.datetime().nullable(),
@@ -429,6 +439,31 @@ export const zTlsIssuanceAdvisory = z.object({
   note: z.string(),
 }) satisfies z.ZodType<TlsIssuanceAdvisory>;
 
+// ── Connect mechanism (wire vocabulary) ─────────────────────────────────────
+// The mechanism that writes a session's records, spelled as the database's
+// `ConnectTier` enum (core record-capabilities.ts `CONNECT_WRITE_TIERS`; the
+// sessions CSV export's `completed_via` column already publishes the same
+// words). It exists BESIDE the integer `tier` because `tier` is the DETECTION
+// route, frozen when detect ran (1 Cloudflare, 2 speaks Domain Connect,
+// 3 guided), and stays 3 for every provider DoDomain connects through its own
+// API: prod 2026-12-17, a Hostinger domain read `tier: 3` on domains/check and
+// on the session its Hostinger one-click completed.
+const zConnectMechanism = z.enum(CONNECT_WRITE_TIERS);
+/** A one-click mechanism: every connect mechanism except `manual`. */
+const zOneClickMechanism = zConnectMechanism.exclude(["manual"]);
+
+/**
+ * How a VERIFIED session got its records: the automated mechanism that was
+ * launched for it and never recorded failing, else `manual`. `null` while the
+ * session has not verified. Read off the append-only attempt ledger
+ * (apps/web lib/connect-tier.ts `completedConnectMechanism`), the same
+ * derivation as the dashboard's "completed with ..." line and the CSV's
+ * `completed_via`. Known limit, documented where it is derived: a user who
+ * launches a one-click, abandons the provider tab without coming back, and
+ * then adds the records by hand reads as that one-click.
+ */
+const zCompletedVia = zConnectMechanism.nullable();
+
 // ── GET /api/v1/sessions/:token ─────────────────────────────────────────────
 // The public session shape — deferred by U1 (PLAN-U1 §9) to F-008. Reserved
 // for future SDK status-polling; today the only caller is apps/web's own test
@@ -443,10 +478,14 @@ export const zPublicSession = z.object({
   /** @deprecated Inert: echoed from creation, consumed by nothing (stored as `ConnectSession.requestedTemplateId`). */
   recipe: z.string().nullable(),
   status: z.string(),
+  /** The DETECTION route (1 Cloudflare, 2 speaks Domain Connect, 3 guided),
+   * frozen when detect ran; NOT how the session completed. Read `completedVia`. */
   tier: z.number().int().nullable(),
   detectedProvider: z.string().nullable(),
   returnUrl: z.string().nullable(),
   expiresAt: z.iso.datetime(),
+  /** See zCompletedVia. Added 2026-12-19, additive. */
+  completedVia: zCompletedVia,
 });
 
 export type PublicSession = z.infer<typeof zPublicSession>;
@@ -486,8 +525,12 @@ export const zIntegratorSession = z.object({
   /** @deprecated Inert: echoed from creation, consumed by nothing (stored as `ConnectSession.requestedTemplateId`). */
   recipe: z.string().nullable(),
   status: z.string(),
+  /** The DETECTION route (1 Cloudflare, 2 speaks Domain Connect, 3 guided),
+   * frozen when detect ran; NOT how the session completed. Read `completedVia`. */
   tier: z.number().int().nullable(),
   detectedProvider: z.string().nullable(),
+  /** See zCompletedVia. Added 2026-12-19, additive. */
+  completedVia: zCompletedVia,
   /** DomainConnection.id once the session finalized; null until then. */
   connectionId: z.string().nullable(),
   createdAt: z.iso.datetime(),
@@ -935,6 +978,16 @@ export const zCheckDomainResponse = z.object({
    * ignores unknown fields.
    */
   oneClickAvailable: z.boolean(),
+  /**
+   * WHICH one-click `oneClickAvailable` means: `null` exactly when it is
+   * `false`, else the mechanism (`cloudflare_oauth`, `domain_connect`, or the
+   * provider's own integration such as `hostinger_oauth`, `porkbun_dns_connect`,
+   * `spaceship_api_key`). `tier`/`method` are the detection route and stay
+   * 3/"guided" for an own-API provider, so this is the field that names its
+   * one-click. Verdict: core one-click.ts `oneClickMechanismFor`. Added
+   * 2026-12-19, additive.
+   */
+  oneClickVia: zOneClickMechanism.nullable(),
 });
 
 export type CheckDomainResponse = z.infer<typeof zCheckDomainResponse>;
@@ -976,11 +1029,11 @@ export const zTemplateProbeOutcome = z.discriminatedUnion("probed", [
 export type TemplateProbeOutcome = z.infer<typeof zTemplateProbeOutcome>;
 
 // The raw template outcomes REPLACE the REST route's derived `oneClickAvailable`
-// here: both preflight surfaces render a finer verdict from the probes
+// (and its `oneClickVia`) here: both preflight surfaces render a finer verdict from the probes
 // themselves (@dodomain/ui/preflight, through the same core one-click.ts), and
 // carrying both would let the two disagree on the wire.
 export const zDomainPreflightResponse = zCheckDomainResponse
-  .omit({ oneClickAvailable: true })
+  .omit({ oneClickAvailable: true, oneClickVia: true })
   .extend({
     // One outcome per registry template — zod 4's enum-keyed record is
     // exhaustive, so a template missing from a response fails validation.
@@ -1040,6 +1093,8 @@ export const zPublicDnsLookupResponse = z.object({
   type: z.enum(LOOKUP_RECORD_TYPES),
   zone: z.string(),
   authoritative: zResolverView,
+  /** Each of the zone's nameservers asked on its own (resolver = NS name); a silent one is `error` / ETIMEOUT. */
+  nameservers: z.array(zResolverView).optional(),
   public: z.array(zResolverView),
   /** true = every completed view agrees with the authoritative answer; false = one differs; null = no authoritative view to judge against. */
   consistent: z.boolean().nullable(),
@@ -1357,6 +1412,43 @@ function isAcceptableHostname(hostname: string): boolean {
 }
 
 /**
+ * The custom URL schemes native web-view shells serve their pages from:
+ * Capacitor and Ionic on iOS (`capacitor://localhost`, `ionic://localhost`),
+ * Tauri on macOS/iOS (`tauri://localhost`). A connect flow embedded inside
+ * such an app has THAT as its ancestor origin (DODOMAIN-WEB-48: an iOS
+ * Capacitor app framing `/connect/<token>` from `capacitor://localhost`), so
+ * an app that restricts embedding must be able to list it. Kept equal to
+ * `NATIVE_WEBVIEW_SCHEMES` in @dodomain/security-headers, which the connect
+ * flow's default policy allows (apps/web/test/
+ * a-connect-frame-is-restricted-only-when-its-app-lists-origins.test.ts).
+ */
+export const NATIVE_WEBVIEW_ORIGIN_SCHEMES = ["capacitor", "ionic", "tauri"] as const;
+
+const NATIVE_WEBVIEW_ORIGIN_PATTERN = new RegExp(
+  `^(${NATIVE_WEBVIEW_ORIGIN_SCHEMES.join("|")})://([^/?#@:]+)/?$`,
+  "i",
+);
+
+/**
+ * `scheme://host` for a native web-view origin, null for a malformed one, and
+ * undefined when the value does not use a native web-view scheme at all (the
+ * caller then applies the web rules). Handled apart from `new URL` because a
+ * non-special scheme has an opaque origin there (`.origin === "null"`), while
+ * WebKit serializes these shells' origin as `capacitor://localhost`, which is
+ * what CSP `frame-ancestors` compares against. No port, path or credentials.
+ */
+function normalizeNativeWebviewOrigin(value: string): string | null | undefined {
+  const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(value)?.[1]?.toLowerCase();
+  if (!scheme || !(NATIVE_WEBVIEW_ORIGIN_SCHEMES as readonly string[]).includes(scheme)) {
+    return undefined;
+  }
+  const match = NATIVE_WEBVIEW_ORIGIN_PATTERN.exec(value);
+  const host = match?.[2]?.toLowerCase();
+  if (!host || !HOSTNAME_PATTERN.test(host)) return null;
+  return `${scheme}://${host}`;
+}
+
+/**
  * Normalizes one origin to its canonical serialization, or returns null when
  * the input is not a well-formed origin this product accepts.
  *
@@ -1378,6 +1470,8 @@ function isAcceptableHostname(hostname: string): boolean {
 export function normalizeAllowedOrigin(value: string): string | null {
   const trimmed = value.trim();
   if (trimmed === "" || trimmed.length > ORIGIN_MAX_LENGTH) return null;
+  const nativeOrigin = normalizeNativeWebviewOrigin(trimmed);
+  if (nativeOrigin !== undefined) return nativeOrigin;
   let url: URL;
   try {
     url = new URL(trimmed);
@@ -1684,6 +1778,16 @@ export const zVerifySessionResponse = z.object({
        * never gates `present`, and a set that trails `authoritativeFound` is the
        * ordinary, healthy meaning of `outcome: "propagating"`. */
       publicFound: z.array(z.string()),
+      /**
+       * Only on `outcome: "address_conflict"`: the A/AAAA answers the zone's
+       * own nameservers publish at this name that were NOT requested, across
+       * both families, verbatim. These are the records to delete (typically a
+       * registrar parking address or a previous host); waiting never clears
+       * the conflict. Added 2026-12-16; absent on every other outcome.
+       */
+      conflictingAddresses: z
+        .array(z.object({ type: z.enum(ADDRESS_RECORD_TYPES), value: z.string() }))
+        .optional(),
     }),
   ),
   /**
@@ -1957,6 +2061,156 @@ export type IonosApplyOutcomeCode = (typeof IONOS_APPLY_OUTCOMES)[number];
 export const zIonosApplyResponse = z.object({ outcome: z.enum(IONOS_APPLY_OUTCOMES) });
 export type IonosApplyResponse = z.infer<typeof zIonosApplyResponse>;
 
+// ── /api/v1/sessions/:token/route53/apply ───────────────────────────────────
+// The Amazon Route 53 access-key connect (behind ROUTE53_KEY_CONNECT_ENABLED),
+// the Spaceship connect's twin. The end user creates an IAM user with a
+// least-privilege Route 53 policy, creates an access key for it, and pastes
+// the access key ID and the secret access key on the hosted connect page; the
+// route uses them for that one request and keeps nothing (packages/core
+// route53.ts, scripts/check-route53-bans.sh).
+//
+// IAM's AccessKey type: AccessKeyId "Length Constraints: Minimum length of 16.
+// Maximum length of 128. Pattern: [\w]+" (IAM API Reference, AccessKey, read
+// 2026-12-15). The secret has no published shape; it is only ever an HMAC key
+// (core route53-sigv4.ts), never a header, so any printable non-space ASCII is
+// taken, within a bound. Whitespace around a paste is trimmed first. A plain
+// object, like zSpaceshipApplyInput: unknown keys are stripped.
+export const zRoute53ApplyInput = z.object({
+  accessKeyId: z.string().trim().min(16).max(128).regex(/^\w+$/),
+  secretAccessKey: z
+    .string()
+    .trim()
+    .min(16)
+    .max(256)
+    .regex(/^[\x21-\x7E]+$/),
+});
+
+/**
+ * Every outcome the Route 53 apply route answers 200 with: the same vocabulary
+ * as SPACESHIP_APPLY_OUTCOMES, read the same way. `key_refused`: AWS refused
+ * the key itself. `scope_missing`: the key's policy does not allow a Route 53
+ * action the connect needs. `not_in_account`: no public hosted zone this key
+ * reaches is the one the domain is delegated to.
+ */
+export const ROUTE53_APPLY_OUTCOMES = [
+  "connected",
+  "pending",
+  "records",
+  "key_refused",
+  "scope_missing",
+  "not_in_account",
+  "rate_limited",
+  "retry",
+  "unreadable",
+  "conflict",
+  "error",
+] as const;
+export type Route53ApplyOutcomeCode = (typeof ROUTE53_APPLY_OUTCOMES)[number];
+export const zRoute53ApplyResponse = z.object({ outcome: z.enum(ROUTE53_APPLY_OUTCOMES) });
+export type Route53ApplyResponse = z.infer<typeof zRoute53ApplyResponse>;
+
+// ── /api/v1/sessions/:token/googleclouddns/apply ────────────────────────────
+// The Google Cloud DNS service-account connect (behind
+// GOOGLECLOUDDNS_KEY_CONNECT_ENABLED), the Route 53 connect's twin. The end
+// user creates a service account with the role the connect page shows, adds a
+// JSON key to it and pastes the whole key file on the hosted connect page; the
+// route uses it for that one request and keeps nothing (packages/core
+// googleclouddns.ts, scripts/check-googleclouddns-bans.sh).
+//
+// The key file is JSON (IAM, "Create and delete service account keys"); the
+// adapter reads and checks its fields. Here only its size and alphabet are
+// bounded: printable ASCII plus the line breaks and tabs a pasted file holds.
+// A plain object: unknown keys are stripped.
+export const zGoogleCloudDnsApplyInput = z.object({
+  key: z
+    .string()
+    .trim()
+    .min(200)
+    .max(8192)
+    .regex(/^\{[\x20-\x7E\t\r\n]+\}$/),
+});
+
+/**
+ * Every outcome the Google Cloud DNS apply route answers 200 with: the same
+ * vocabulary as ROUTE53_APPLY_OUTCOMES. `key_refused`: the pasted file is not
+ * a usable service-account key, or Google refused it (deleted or disabled
+ * key, invalid_grant). `scope_missing`: Google answered 403 (the service
+ * account lacks a permission, or the Cloud DNS API is off in its project).
+ * `not_in_account`: no public managed zone in the key's project serves the
+ * domain.
+ */
+export const GOOGLECLOUDDNS_APPLY_OUTCOMES = [
+  "connected",
+  "pending",
+  "records",
+  "key_refused",
+  "scope_missing",
+  "not_in_account",
+  "rate_limited",
+  "retry",
+  "unreadable",
+  "conflict",
+  "error",
+] as const;
+export type GoogleCloudDnsApplyOutcomeCode = (typeof GOOGLECLOUDDNS_APPLY_OUTCOMES)[number];
+export const zGoogleCloudDnsApplyResponse = z.object({
+  outcome: z.enum(GOOGLECLOUDDNS_APPLY_OUTCOMES),
+});
+export type GoogleCloudDnsApplyResponse = z.infer<typeof zGoogleCloudDnsApplyResponse>;
+
+// ── /api/v1/sessions/:token/namecom/apply ───────────────────────────────────
+// The name.com API-token connect (behind NAMECOM_KEY_CONNECT_ENABLED), the
+// IONOS connect's twin. The end user creates an API token under Account
+// Settings > Security > API Tokens and pastes their API username and that
+// token on the hosted connect page; the route uses them for that one request
+// and keeps nothing (packages/core namecom.ts, scripts/check-namecom-bans.sh).
+//
+// They travel as HTTP Basic (`<username>:<token>`, name.com Authentication
+// guide), so the username may hold no colon (RFC 7617: the first colon ends
+// the user-id) and neither may hold a space or a control character. name.com
+// publishes no length or alphabet for either; the bounds are ours.
+// Whitespace around a paste is trimmed first. A plain object, like
+// zSpaceshipApplyInput: unknown keys are stripped.
+export const zNamecomApplyInput = z.object({
+  username: z
+    .string()
+    .trim()
+    .min(1)
+    .max(128)
+    .regex(/^[\x21-\x39\x3B-\x7E]+$/),
+  token: z
+    .string()
+    .trim()
+    .min(8)
+    .max(256)
+    .regex(/^[\x21-\x7E]+$/),
+});
+
+/**
+ * Every outcome the name.com apply route answers 200 with: the same vocabulary
+ * as SPACESHIP_APPLY_OUTCOMES, read the same way. `key_refused`: name.com
+ * refused the username and token (401). `scope_missing`: name.com answered
+ * 403, the account's "name.com API Access" setting is off (two-step
+ * verification on). `not_in_account`: the domain is not in the account the
+ * token belongs to.
+ */
+export const NAMECOM_APPLY_OUTCOMES = [
+  "connected",
+  "pending",
+  "records",
+  "key_refused",
+  "scope_missing",
+  "not_in_account",
+  "rate_limited",
+  "retry",
+  "unreadable",
+  "conflict",
+  "error",
+] as const;
+export type NamecomApplyOutcomeCode = (typeof NAMECOM_APPLY_OUTCOMES)[number];
+export const zNamecomApplyResponse = z.object({ outcome: z.enum(NAMECOM_APPLY_OUTCOMES) });
+export type NamecomApplyResponse = z.infer<typeof zNamecomApplyResponse>;
+
 // ── /api/v1/webhook-endpoints ───────────────────────────────────────────────
 // The REST lifecycle for an app's webhook endpoints (2026-08-17): the same set
 // the dashboard's Webhooks card manages, so an integrator can drive it from CI/
@@ -2126,6 +2380,15 @@ export const LANDING_ONE_CLICK_LEAD_SOURCE =
  * says what is kept. */
 export const LANDING_LEAD_CONSENT_VERSION = "2026-12-10";
 
+/** The longest "What do you need? (optional)" answer the provider grid's
+ * Notify me form takes (Aladdin 2026-12-19: a platform owner left only an
+ * email, and nobody could tell what he wanted). The form's textarea caps at
+ * the same number, so only a script ever meets the refusal. */
+export const LANDING_LEAD_NEED_MAX = 1000;
+
+/** The words for a need over LANDING_LEAD_NEED_MAX. */
+const LANDING_LEAD_NEED_TOO_LONG = "Keep what you need under 1,000 characters.";
+
 /** The one email shape every landing lead form accepts. */
 const zLandingLeadEmail = z
   .string()
@@ -2176,6 +2439,16 @@ export const zLandingLeadInput = z
     /** The first-touch attribution the page read (packages/ui first-touch.ts),
      * re-sanitized by the receiver; absent when the visitor declined cookies. */
     firstTouch: z.unknown().optional(),
+    /** What the visitor needs, in their own words: optional, trimmed, capped,
+     * plain text (line breaks kept, other control characters refused). The
+     * empty string when left out. Never on a lookup lead (no form was shown). */
+    need: z
+      .string()
+      .trim()
+      .max(LANDING_LEAD_NEED_MAX, { message: LANDING_LEAD_NEED_TOO_LONG })
+      .refine((need) => !/[^\P{Cc}\t\n\r]/u.test(need), { message: "Use plain text." })
+      .optional()
+      .transform((need) => need ?? ""),
     /** A field people never see. A filled one is a bot: refused, not stored. */
     website: z.string().max(0).optional(),
   })
@@ -2183,6 +2456,9 @@ export const zLandingLeadInput = z
     const lookup = lead.source === LANDING_LOOKUP_LEAD_SOURCE;
     if (lookup && lead.email !== "") {
       ctx.addIssue({ code: "custom", path: ["email"], message: "A lookup lead carries no email." });
+    }
+    if (lookup && lead.need !== "") {
+      ctx.addIssue({ code: "custom", path: ["need"], message: "A lookup lead carries no need." });
     }
     if (!lookup && lead.email === "") {
       ctx.addIssue({
@@ -2282,41 +2558,147 @@ export const zLandingVolumeContactInput = z.object({
 
 export type LandingVolumeContactInput = z.infer<typeof zLandingVolumeContactInput>;
 
-/** Parses any body the landing lead path accepts: a volume contact request by
- * its source, every other lead with zLandingLeadInput. The proxy and the app
- * route both call this, so the two hops can never disagree. */
+// ── Landing open-source request: the pricing page's "Free for open source" ──
+// Amin 2026-12-23: every product with an SDK shows a free upgrade for open-source
+// projects on its pricing page. The button opens a three-field form (repository
+// link, a few words about the project, an email to reply to). It rides the same
+// lead path as the Enterprise volume request: the landing's same-origin proxy,
+// then apps/web POST /api/public/landing-lead, stored as a LandingLead row with
+// this source and mailed to OUR support inbox by the worker
+// (lib/landing-volume-contact.ts). Review is by hand; nothing here grants a plan.
+
+/** The source of an open-source plan request. Not in LANDING_LEAD_SOURCES: its
+ * shape is its own (zLandingOpenSourceInput). */
+export const LANDING_OSS_LEAD_SOURCE = "pricing-open-source";
+
+/** The promise the visitor saw above the button. Bump it when that copy changes. */
+export const LANDING_OSS_CONSENT_VERSION = "2026-12-23";
+
+/** The longest "About the project" answer. The form's textarea caps at the same
+ * number, so only a script ever meets the refusal. */
+export const LANDING_OSS_ABOUT_MAX = 1000;
+
+/** The longest repository link taken. */
+export const LANDING_OSS_REPO_URL_MAX = 300;
+
+/** The public code hosts a repository link may point at (the host and its
+ * subdomains). A link anywhere else is refused with words that name these. */
+export const LANDING_OSS_REPO_HOSTS = [
+  "github.com",
+  "gitlab.com",
+  "bitbucket.org",
+  "codeberg.org",
+  "sr.ht",
+  "gitea.com",
+  "sourceforge.net",
+] as const;
+
+/** The words for a repository link that is not one of those. */
+export const LANDING_OSS_REPO_URL_WORDS =
+  "Paste a link to your public repository on GitHub, GitLab, Bitbucket or Codeberg.";
+
+/** True for an http(s) link, with no sign-in details, on one of
+ * LANDING_OSS_REPO_HOSTS and naming something below the host (the owner at
+ * least). The one rule the form and the server both hold. */
+export function isPublicRepoUrl(value: string): boolean {
+  const trimmed = value.trim();
+  if (trimmed === "" || trimmed.length > LANDING_OSS_REPO_URL_MAX) return false;
+  if (/\p{Cc}/u.test(trimmed) || /\s/.test(trimmed)) return false;
+  let url: URL;
+  try {
+    url = new URL(trimmed);
+  } catch {
+    return false;
+  }
+  if (url.protocol !== "https:" && url.protocol !== "http:") return false;
+  if (url.username !== "" || url.password !== "") return false;
+  const host = url.hostname.toLowerCase();
+  const onKnownHost = LANDING_OSS_REPO_HOSTS.some(
+    (known) => host === known || host.endsWith(`.${known}`),
+  );
+  return onKnownHost && url.pathname.replace(/\//g, "") !== "";
+}
+
+export const zLandingOpenSourceInput = z.object({
+  source: z.literal(LANDING_OSS_LEAD_SOURCE),
+  repoUrl: z
+    .string()
+    .trim()
+    .max(LANDING_OSS_REPO_URL_MAX, { message: "Keep the link under 300 characters." })
+    .refine(isPublicRepoUrl, { message: LANDING_OSS_REPO_URL_WORDS }),
+  about: z
+    .string()
+    .trim()
+    .max(LANDING_OSS_ABOUT_MAX, { message: "Keep this under 1,000 characters." })
+    .refine((about) => !/[^\P{Cc}\t\n\r]/u.test(about), { message: "Use plain text." })
+    .optional()
+    .transform((about) => about ?? ""),
+  email: zLandingLeadEmail,
+  consentVersion: z.literal(LANDING_OSS_CONSENT_VERSION),
+  /** How long the form was open before it was sent, in milliseconds. */
+  fillMs: z.number().int().min(0).max(86_400_000),
+  /** As on zLandingLeadInput: re-sanitized by the receiver. */
+  firstTouch: z.unknown().optional(),
+  /** A field people never see. Accepted here so the server can drop a filled
+   * one quietly (and log it) instead of telling a bot what tripped it. */
+  website: z.string().max(500).optional(),
+  /** The Cloudflare Turnstile widget's token, as on the volume request. */
+  turnstileToken: z.string().max(2048).optional(),
+});
+
+export type LandingOpenSourceInput = z.infer<typeof zLandingOpenSourceInput>;
+
+/** Everything the landing lead path can carry once parsed. */
+export type LandingLeadRequest =
+  LandingLeadInput | LandingVolumeContactInput | LandingOpenSourceInput;
+
+/** Parses any body the landing lead path accepts: a volume contact request or
+ * an open-source plan request by its source, every other lead with
+ * zLandingLeadInput. The proxy and the app route both call this, so the two
+ * hops can never disagree. */
 export function parseLandingLeadRequest(
   body: unknown,
-):
-  | { success: true; data: LandingLeadInput | LandingVolumeContactInput }
-  | { success: false; error: z.ZodError } {
-  const parsed = claimsVolumeSource(body)
+): { success: true; data: LandingLeadRequest } | { success: false; error: z.ZodError } {
+  const parsed = claimsSource(body, LANDING_VOLUME_LEAD_SOURCE)
     ? zLandingVolumeContactInput.safeParse(body)
-    : zLandingLeadInput.safeParse(body);
+    : claimsSource(body, LANDING_OSS_LEAD_SOURCE)
+      ? zLandingOpenSourceInput.safeParse(body)
+      : zLandingLeadInput.safeParse(body);
   return parsed.success
     ? { success: true, data: parsed.data }
     : { success: false, error: parsed.error };
 }
 
-function claimsVolumeSource(body: unknown): boolean {
+function claimsSource(body: unknown, source: string): boolean {
   return (
-    typeof body === "object" &&
-    body !== null &&
-    (body as { source?: unknown }).source === LANDING_VOLUME_LEAD_SOURCE
+    typeof body === "object" && body !== null && (body as { source?: unknown }).source === source
   );
 }
 
 /** The plain words for a body parseLandingLeadRequest refused. Plain text,
  * never the visitor's input echoed back. */
 export function landingLeadRefusalCopy(body: unknown): string {
-  return claimsVolumeSource(body)
-    ? "Check the form and send it again."
-    : "Check the email and the domain, then send it again.";
+  if (claimsSource(body, LANDING_VOLUME_LEAD_SOURCE)) return "Check the form and send it again.";
+  if (claimsSource(body, LANDING_OSS_LEAD_SOURCE)) {
+    return "Check the repository link and the email, then send it again.";
+  }
+  const need = typeof body === "object" && body !== null ? (body as { need?: unknown }).need : null;
+  if (typeof need === "string" && need.trim().length > LANDING_LEAD_NEED_MAX) {
+    return LANDING_LEAD_NEED_TOO_LONG;
+  }
+  return "Check the email and the domain, then send it again.";
 }
 
 /** True for a parsed volume contact request. */
 export function isLandingVolumeContact(
-  lead: LandingLeadInput | LandingVolumeContactInput,
+  lead: LandingLeadRequest,
 ): lead is LandingVolumeContactInput {
   return lead.source === LANDING_VOLUME_LEAD_SOURCE;
+}
+
+/** True for a parsed open-source plan request. */
+export function isLandingOpenSourceRequest(
+  lead: LandingLeadRequest,
+): lead is LandingOpenSourceInput {
+  return lead.source === LANDING_OSS_LEAD_SOURCE;
 }

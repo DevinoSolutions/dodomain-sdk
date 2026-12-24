@@ -431,10 +431,10 @@ test("an unrelated TXT coexists: the new value is added beside it", async () => 
   ]);
 });
 
-test("unreadable existing records refuse as a conflict rather than guess", async () => {
+test("unreadable existing records refuse as unreadable rather than guess", async () => {
   const mock = mockDynadot({ readResult: { content: [{ type: "text", text: "mystery" }] } });
   const outcome = await applyDynadotRecords(baseInput, mock.fetcher);
-  assert.ok(!outcome.ok && outcome.error.stage === "conflict");
+  assert.ok(!outcome.ok && outcome.error.stage === "unreadable");
   assert.ok(!mock.tools.some((call) => call.name === "set_domain_records"));
 });
 
@@ -466,7 +466,7 @@ test("HTTP failures carry only a fixed stage and status, never a body or the tok
   for (const [failStage, status] of [
     ["exchange", 400],
     ["initialize", 401],
-    ["read", 429],
+    ["read", 503],
     ["write", 500],
   ] as const) {
     const mock = mockDynadot({ failStage, status });

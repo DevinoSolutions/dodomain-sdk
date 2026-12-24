@@ -44,8 +44,45 @@ for (const [type, value, other, foreign] of [
     assert.equal(result.outcome, "address_conflict");
     assert.match(result.note, /unrequested A or AAAA/);
     assert.deepEqual(result.authoritativeFound, [value]);
+    assert.deepEqual(result.conflictingAddresses, [{ type: other, value: foreign }]);
   });
 }
+
+test("an address conflict names exactly the unrequested addresses the zone publishes, so the page can say which to delete", async () => {
+  // The julialang.org shape (prod 2026-12-16): a registrar publishes four A
+  // records at the apex and the session asks for only one of them.
+  const resolver = fakeResolver({
+    resolve4: async () => ["151.101.1.55", "151.101.65.55", "151.101.129.55", "151.101.193.55"],
+    resolve6: async () => [],
+  });
+  const result = await verifyRecord(
+    { type: "A", fqdn: "julialang.org", expect: "151.101.1.55" },
+    {
+      zone: "julialang.org",
+      resolver,
+      authoritativeResolverFor: authoritativeReturning(resolver),
+    },
+  );
+  assert.equal(result.outcome, "address_conflict");
+  assert.deepEqual(result.conflictingAddresses, [
+    { type: "A", value: "151.101.65.55" },
+    { type: "A", value: "151.101.129.55" },
+    { type: "A", value: "151.101.193.55" },
+  ]);
+});
+
+test("a verified address carries no conflicting addresses at all", async () => {
+  const resolver = fakeResolver({
+    resolve4: async () => ["192.0.2.1"],
+    resolve6: async () => [],
+  });
+  const result = await verifyRecord(
+    { type: "A", fqdn: "www.example.com", expect: "192.0.2.1" },
+    { zone: "example.com", resolver, authoritativeResolverFor: authoritativeReturning(resolver) },
+  );
+  assert.equal(result.outcome, "verified");
+  assert.equal(result.conflictingAddresses, undefined);
+});
 
 test("verification accepts the complete requested dual-family set and rejects a foreign same-family member", async () => {
   const resolver = fakeResolver({

@@ -7,11 +7,13 @@ import {
   applyHostingerRecords,
   buildHostingerAuthorizeUrl,
   hostingerPkce,
+  HostingerError,
   hostingerZoneBody,
   HOSTINGER_AUTHORIZE_URL,
   HOSTINGER_TOKEN_URL,
   HOSTINGER_REVOKE_URL,
   type HostingerApplyOutcome,
+  type HostingerConflictReason,
 } from "../src/hostinger.ts";
 import { RECORD_TYPES, TIER_WRITABLE_TYPES } from "../src/record-capabilities.ts";
 import type { SessionRecord } from "../src/records.ts";
@@ -192,6 +194,14 @@ function failureOf(outcome: HostingerApplyOutcome): Error {
   return (outcome as { error: Error }).error;
 }
 
+/** The closed reason a refused one-click carries for telemetry. */
+function conflictReasonOf(outcome: HostingerApplyOutcome): HostingerConflictReason | undefined {
+  const error = failureOf(outcome);
+  assert.ok(error instanceof HostingerError);
+  assert.equal(error.stage, "conflict");
+  return error.conflictReason;
+}
+
 test("portfolio ownership precedes validation/write and success revokes before returning", async () => {
   const mock = mockHostinger();
   assert.deepEqual(await applyHostingerRecords(input, mock.fetcher), {
@@ -318,6 +328,7 @@ test("conflicting SPF is left for guided setup; existing values are never replac
     fetcher,
   );
   assert.equal(failureOf(outcome).message, "Hostinger conflict failed");
+  assert.equal(conflictReasonOf(outcome), "policy");
   assert.equal(mock.calls.includes("write"), false);
   assert.equal(mock.calls.at(-1), "revoke");
 });
@@ -404,6 +415,7 @@ for (const [label, set] of [
       zone.fetcher,
     );
     assert.equal(failureOf(outcome).message, "Hostinger conflict failed");
+    assert.equal(conflictReasonOf(outcome), "policy");
     assert.equal(zone.calls.includes("write"), false);
     assert.equal(zone.calls.at(-1), "revoke");
   });
@@ -417,6 +429,7 @@ for (const name of ["customer.com.", "Customer.Com", "@"]) {
       zone.fetcher,
     );
     assert.equal(failureOf(outcome).message, "Hostinger conflict failed");
+    assert.equal(conflictReasonOf(outcome), "address");
     assert.equal(zone.calls.includes("write"), false);
   });
 }
@@ -445,9 +458,47 @@ for (const [label, set] of [
     ]);
     const outcome = await applyHostingerRecords(apexInput, zone.fetcher);
     assert.equal(failureOf(outcome).message, "Hostinger conflict failed");
+    assert.equal(conflictReasonOf(outcome), "unreadable");
     assert.equal(zone.calls.includes("write"), false);
   });
 }
+
+test("a CNAME beside a record of another type at the same name is refused as a cname conflict", async () => {
+  const zone = apexZone([{ name: "www", type: "A", records: [{ content: "198.51.100.7" }] }]);
+  const outcome = await applyHostingerRecords(
+    { ...apexInput, records: [{ type: "CNAME", host: "www", value: "target.example.net" }] },
+    zone.fetcher,
+  );
+  assert.equal(conflictReasonOf(outcome), "cname");
+  assert.equal(zone.calls.includes("write"), false);
+});
+
+test("a different CNAME already at the name is refused as a cname conflict", async () => {
+  const zone = apexZone([
+    { name: "www", type: "CNAME", records: [{ content: "parking.example.net." }] },
+  ]);
+  const outcome = await applyHostingerRecords(
+    { ...apexInput, records: [{ type: "CNAME", host: "www", value: "target.example.net" }] },
+    zone.fetcher,
+  );
+  assert.equal(conflictReasonOf(outcome), "cname");
+  assert.equal(zone.calls.includes("write"), false);
+});
+
+test("a different value on a type that cannot hold two is refused as a value conflict", async () => {
+  const zone = apexZone([
+    { name: "@", type: "MX", records: [{ content: "10 old-mail.example.net." }] },
+  ]);
+  const outcome = await applyHostingerRecords(
+    {
+      ...apexInput,
+      records: [{ type: "MX", host: "@", value: "new-mail.example.net", priority: 5 }],
+    },
+    zone.fetcher,
+  );
+  assert.equal(conflictReasonOf(outcome), "value");
+  assert.equal(zone.calls.includes("write"), false);
+});
 
 test("null, empty or invalid portfolio rows are skipped and the owned domain still matches", async () => {
   const bad = [null, {}, { domain: "" }, { domain: 7 }, { domain: "not a domain!" }, "x"];
@@ -503,7 +554,15 @@ for (const scenario of addressWriteCases) {
       mock.fetcher,
     );
     assert.equal(outcome.ok, !scenario.conflict);
-    if (!outcome.ok) assert.equal(outcome.error.message, "Hostinger conflict failed");
+    if (!outcome.ok) {
+      assert.equal(outcome.error.message, "Hostinger conflict failed");
+      assert.equal(
+        conflictReasonOf(outcome),
+        [...scenario.existing, ...scenario.requested].some((row) => row.type === "CNAME")
+          ? "cname"
+          : "address",
+      );
+    }
     assert.equal(mock.written.length, scenario.writes);
     assert.equal(mock.calls.at(-1), "revoke");
   });

@@ -1,4 +1,10 @@
 // Dynadot one-click connect (T-16321) over Dynadot's OAuth-protected MCP server.
+// LIVE by owner order 2026-12-14 (no test domain bought): the documented
+// contract is pinned by test/dynadot-contract.test.ts (every fixture cited to
+// Dynadot's published OAuth metadata and its REST v2 DNS reference, read
+// 2026-12-15), the web layer tags every failure provider=dynadot (apps/web
+// lib/one-click-telemetry.ts), and scripts/provider-smoke/dynadot.mjs is the
+// opt-in read-only live check.
 // Proven live 2026-11-10 (by hand, not by this module): protected resource
 // https://mcp.dynadot.com, authorization server https://oauth.dynadot.com,
 // PKCE S256 only, a PUBLIC client (no secret) registered once by an operator at
@@ -106,6 +112,27 @@ export function buildDynadotAuthorizeUrl(
   return url.toString();
 }
 
+/**
+ * Where a Dynadot apply stopped.
+ *
+ * - `records`         the session's records cannot be written through this API.
+ * - `exchange`        the code exchange failed or answered no usable token.
+ * - `initialize`      the MCP handshake failed.
+ * - `mcp_not_enabled` MCP is switched off in the approving Dynadot account.
+ * - `read`            the records read failed in transit or with a server error.
+ * - `domain`          the read was refused: the domain is not readable in the
+ *                     approving account (not there, or not on Dynadot DNS).
+ * - `unreadable`      the read answered, but not in a shape we can read whole
+ *                     (no DNS record lists, e.g. a parked domain, or a value we
+ *                     cannot compare). Refused, never guessed: the write echoes
+ *                     the apex rows back.
+ * - `conflict`        existing records would be changed or contradicted.
+ * - `email_settings`  Dynadot refuses DNS changes while the domain has Email
+ *                     Settings on (REST v2 set_dns, its documented 409).
+ * - `rate_limited`    Dynadot answered 429 or its documented "Too many
+ *                     requests" refusal.
+ * - `write`           the write failed in transit or with a server error.
+ */
 type DynadotStage =
   | "records"
   | "exchange"
@@ -113,7 +140,10 @@ type DynadotStage =
   | "mcp_not_enabled"
   | "read"
   | "domain"
+  | "unreadable"
   | "conflict"
+  | "email_settings"
+  | "rate_limited"
   | "write";
 /** Only fixed stages and HTTP status escape the credential boundary. No response
  * body, provider text, transport exception, token, or cause is ever attached. */
@@ -340,7 +370,10 @@ async function request(
       redirect: "error",
       signal: AbortSignal.timeout(15_000),
     });
-    if (!response.ok) throw new DynadotError(stage, response.status);
+    if (!response.ok) {
+      if (response.status === 429) throw new DynadotError("rate_limited", 429);
+      throw new DynadotError(stage, response.status);
+    }
     return response;
   } catch (error) {
     if (error instanceof DynadotError) throw error;
@@ -423,6 +456,14 @@ async function sseUntil(
 type DynadotToolName = "get_domain_records" | "set_domain_records";
 
 const TOOL_ERROR_MCP_NOT_ENABLED = /^\s*MCP_NOT_ENABLED\b/;
+/** Dynadot's documented set_dns refusals (REST v2 DNS reference, read
+ * 2026-12-15): 409 "Cannot set DNS for <domain> since the domain has existing
+ * Email Settings. Please disable Email Settings to set DNS." and 429 "Too many
+ * requests. Rate limit exceeded. Please try again after 60 seconds." Matched
+ * against the tool error text only to pick a fixed stage; the text itself
+ * never leaves this module. */
+const TOOL_ERROR_EMAIL_SETTINGS = /existing Email Settings/i;
+const TOOL_ERROR_RATE_LIMITED = /Too many requests|Rate limit exceeded/i;
 
 /** A short-lived MCP session bound to one bearer, used inside one request. */
 function mcpSession(bearer: string, fetcher: typeof fetch) {
@@ -494,9 +535,13 @@ function mcpSession(bearer: string, fetcher: typeof fetch) {
         throw new DynadotError(
           TOOL_ERROR_MCP_NOT_ENABLED.test(message)
             ? "mcp_not_enabled"
-            : stage === "read"
-              ? "domain"
-              : stage,
+            : TOOL_ERROR_RATE_LIMITED.test(message)
+              ? "rate_limited"
+              : stage === "write" && TOOL_ERROR_EMAIL_SETTINGS.test(message)
+                ? "email_settings"
+                : stage === "read"
+                  ? "domain"
+                  : stage,
         );
       }
       return result;
@@ -562,10 +607,10 @@ export async function applyDynadotRecords(
     );
     // Unreadable existing records: refuse rather than guess, since the write
     // echoes the apex rows back (see below).
-    if (read === null) throw new DynadotError("conflict");
+    if (read === null) throw new DynadotError("unreadable");
     const existing = [...read.main, ...read.sub].map((row) => {
       const value = row.type === "TXT" ? existingTxtValue(row.value1) : row.value1;
-      if (value === null) throw new DynadotError("conflict");
+      if (value === null) throw new DynadotError("unreadable");
       const priority = row.value2 === undefined ? undefined : Number(row.value2);
       return {
         name: row.name,

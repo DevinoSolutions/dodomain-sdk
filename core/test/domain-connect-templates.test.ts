@@ -17,6 +17,7 @@ import { test } from "node:test";
 import {
   DOMAIN_CONNECT_TEMPLATE_VARIANTS,
   DOMAIN_CONNECT_TEMPLATES,
+  REGISTRY_TEMPLATE_COUNTS,
   domainConnectTemplate,
   renderTemplateRecords,
   templateVariableNames,
@@ -225,6 +226,34 @@ test("exactly the three token-carrying templates have a -v2 sibling", () => {
   for (const variant of DOMAIN_CONNECT_TEMPLATE_VARIANTS) {
     assert.equal(registryIds.has(variant.serviceId), false, variant.serviceId);
   }
+});
+
+// A template that is not merged anywhere yet can still choose its variable
+// names, so it never names the one GoDaddy reserves: otherwise it would need a
+// `-v2` sibling the day a provider that reserves `token` serves it.
+test("the public registry count is 6 DoDomain templates plus 3 -v2 variants, derived from the code", () => {
+  // Re-check https://github.com/Domain-Connect/Templates (files dodomain.io.*.json)
+  // before changing these numbers: the State of Domain Connect page prints them.
+  assert.deepEqual(REGISTRY_TEMPLATE_COUNTS, { services: 6, variants: 3 });
+  const merged = (DOMAIN_CONNECT_TEMPLATES as readonly DomainConnectTemplate[]).filter(
+    (template) => template.prepared !== true,
+  );
+  assert.equal(REGISTRY_TEMPLATE_COUNTS.services, merged.length);
+  assert.equal(REGISTRY_TEMPLATE_COUNTS.variants, DOMAIN_CONNECT_TEMPLATE_VARIANTS.length);
+});
+
+test("no prepared template names the variable `token` (GoDaddy reserves it)", () => {
+  const prepared = DOMAIN_CONNECT_TEMPLATES.filter((t) => (t as DomainConnectTemplate).prepared);
+  assert.ok(prepared.length > 0);
+  for (const template of prepared) {
+    assert.equal(
+      templateVariableNames(template).includes("token"),
+      false,
+      `${template.serviceId} names \`token\``,
+    );
+  }
+  assert.ok(templateVariableNames(domainConnectTemplate("website")).includes("verification"));
+  assert.doesNotMatch(JSON.stringify(readTemplateFile("website")), /%token%/);
 });
 
 for (const variant of DOMAIN_CONNECT_TEMPLATE_VARIANTS) {

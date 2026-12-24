@@ -51,9 +51,15 @@ const INFOMANIAK_PAGE_SIZE = 100;
 const INFOMANIAK_MAX_PAGES = 20;
 const REQUEST_TIMEOUT_MS = 10_000;
 // Every `target` this module sends is printable ASCII.
-// TODO(scope): T-26867: Infomaniak's documented maximum for `target` is
-// unproven live; 4096 is a conservative bound, not a published one.
+// TODO(scope): T-26867: the reference (read 2026-12-14) states no maximum for
+// `target`; 4096 is a conservative bound, not a published one.
 const TARGET_VALUE = /^[\x20-\x7E]{1,4096}$/;
+// The create body's `ttl` is `required: true` (min 60, max 86400) in the
+// reference (developer.infomaniak.com/docs/api/post/2/zones/{zone}/records,
+// read 2026-12-14), whose own example sends 3600. A record with no requested
+// TTL is therefore created with the example's 3600, never without one: that
+// value is TIER_TTL_RULES.infomaniak_api_key.unrequested, which writtenTtl
+// returns, so the approval panel names the same number this writer sends.
 
 /** Infomaniak error codes this module reads (the `error.code` of an
  * `{ result: "error", error: { code, ... } }` body). Any other code falls back
@@ -118,14 +124,24 @@ function normalizeDomain(domain: string): string {
   return normalized;
 }
 
+/** writtenTtl never returns null for this tier (its rule carries `unrequested`);
+ * a null here means that rule lost it, which must fail loudly, never send a
+ * body the API refuses. */
+function requiredTtl(written: number | null): number {
+  if (written === null)
+    throw new Error("infomaniak: TIER_TTL_RULES.infomaniak_api_key lost its unrequested TTL");
+  return written;
+}
+
 /** One record a write creates: `source` relative to the zone ("." for the
  * apex), the record type, the `target` (MX as "<priority> <exchange>", the
- * priority inline as the API documents), and the TTL when one was requested. */
+ * priority inline), and the TTL (the requested one, clamped, else the
+ * documented example's 3600: the API requires one). */
 export interface InfomaniakRecordBody {
   source: string;
   type: string;
   target: string;
-  ttl?: number;
+  ttl: number;
 }
 
 /**
@@ -136,10 +152,20 @@ export interface InfomaniakRecordBody {
  * Spaceship rule): verification compares values, never TTLs. Duplicate
  * requests (same source, type and target) collapse to one body.
  *
- * TODO(scope): T-26867: the target spelling is unproven live. CNAME and MX
- * targets go without a trailing dot and TXT unquoted (the field is the record
- * value, not a master-file line); a live create against a real Infomaniak
- * zone must confirm both before the flag is turned on.
+ * The documented part (body keys `source`/`type`/`target`/`ttl`, "." for the
+ * apex source, the writable type enum, `ttl` required in 60..86400) is pinned
+ * by test/infomaniak-contract.test.ts against the reference
+ * (developer.infomaniak.com/docs/api/post/2/zones/{zone}/records, read
+ * 2026-12-14).
+ *
+ * TODO(scope): T-26867: the reference's example values are placeholders (its
+ * MX example sends the target "1.2.3.4"), so the spelling of CNAME, MX and TXT
+ * `target` is not settled by it. CNAME and MX targets go without a trailing dot
+ * (MX with the priority inline) and TXT unquoted (the field is the record
+ * value, not a master-file line). A live create against a real Infomaniak
+ * zone confirms it; until then a wrong spelling cannot pass silently: the flow
+ * verifies every record against the authoritative nameservers and a mismatch
+ * reaches Sentry tagged provider=infomaniak stage=verify (RUNBOOK.md 5.1).
  */
 export function infomaniakRecordBodies(
   domain: string,
@@ -179,7 +205,7 @@ export function infomaniakRecordBodies(
       source,
       type: record.type,
       target,
-      ...(written === null ? {} : { ttl: written }),
+      ttl: requiredTtl(written),
     };
     if (
       !bodies.some(
@@ -258,11 +284,14 @@ export function readInfomaniakTxtValue(raw: string): string | null {
   return out;
 }
 
-// TODO(scope): T-26867: the zone GET's real spelling (apex as "." or "@",
-// relative vs fully qualified sources, trailing dots, TXT quoting) is unproven
-// until a live read against an Infomaniak zone; we own none. Every plausible
-// spelling is normalized here, and a name or value that still cannot be read
-// refuses the apply ("unreadable", then guided setup) instead of guessing.
+// The zone GET's documented envelope and record keys (`result`, `data[]` of
+// `{ id, source, type, ttl, target, updated_at }`, `total`/`page`/`pages`/
+// `items_per_page`; reference read 2026-12-14) are pinned by
+// test/infomaniak-contract.test.ts. The reference does not show a real apex,
+// MX or TXT record, so the apex spelling ("." or "@"), trailing dots and TXT
+// quoting are normalized every plausible way, and a name or value that still
+// cannot be read refuses the apply ("unreadable", then guided setup) instead of
+// guessing (the write side is the open item on the record bodies).
 function normalizeExisting(item: unknown, zone: string): InfomaniakExistingRecord {
   const base = zExistingRecord.safeParse(item);
   if (!base.success) throw new InfomaniakError("unreadable");
@@ -377,11 +406,11 @@ export type InfomaniakApplyOutcome =
  * Read the zone, refuse a conflict, then create only the missing records
  * without touching any record already there.
  *
- * Endpoints (developer.infomaniak.com/docs/api, 2026-12-12):
+ * Endpoints (developer.infomaniak.com/docs/api, 2026-12-14):
  *   - GET  /2/zones/{zone}/records   the zone's records; 404 for a zone the
  *     token does not reach.
  *   - POST /2/zones/{zone}/records   create one record, body `{ source, type,
- *     target, ttl? }`. `dns_record_already_exists` and
+ *     target, ttl }` (`ttl` is required). `dns_record_already_exists` and
  *     `dns_record_mutual_exclusion` are its refusals.
  * PUT /2/zones/{zone}/records/{record_id} (an update) and DELETE are never called.
  *
@@ -392,9 +421,11 @@ export type InfomaniakApplyOutcome =
  * the terminal `write` stage (the zone may be partly updated), never a
  * retryable one.
  *
- * TODO(scope): T-26867: unproven live. No Infomaniak zone has been written
- * through this function yet (no Infomaniak account exists); every request and
- * response shape here is read from the reference and pinned by MOCK tests only.
+ * Every request and response shape here is read from the reference and
+ * pinned, with the reference's own example bodies as fixtures, by
+ * test/infomaniak-contract.test.ts (MOCK transport). No Infomaniak zone has
+ * been written through this function live (no Infomaniak account exists);
+ * scripts/provider-smoke/infomaniak.mjs is the opt-in read-only live check.
  *
  * No persistence, logging or telemetry belongs inside this function, and the
  * credential is never retried, refreshed or kept.
@@ -483,8 +514,9 @@ export async function applyInfomaniakRecords(
       const body = zZonePage.safeParse(await json("unreadable", response));
       if (!body.success) throw new InfomaniakError("unreadable");
       existing.push(...normalizeInfomaniakZone(body.data.data, zone));
-      // TODO(scope): T-26867: whether this endpoint pages at all is unproven
-      // live. No `pages` on the envelope = the whole zone in one answer.
+      // The reference documents `page`/`per_page` and a `pages` count on the
+      // envelope (read 2026-12-14; pinned by test/infomaniak-contract.test.ts).
+      // No `pages` on the envelope = the whole zone in one answer.
       if (body.data.pages === undefined || page >= body.data.pages) return existing;
     }
     // More pages than we read: a conflict could hide on a page we never saw.

@@ -49,8 +49,11 @@ export type RecordType = (typeof RECORD_TYPES)[number];
 export const LOOKUP_RECORD_TYPES = [...RECORD_TYPES] as const;
 export type LookupRecordType = (typeof LOOKUP_RECORD_TYPES)[number];
 
+/** The two address families (IPv4, IPv6) that serve the same name. */
+export const ADDRESS_RECORD_TYPES = ["A", "AAAA"] as const satisfies readonly RecordType[];
+
 /** Address lookups are the resolver operations that expose per-record TTL. */
-export type AddressRecordType = Extract<RecordType, "A" | "AAAA">;
+export type AddressRecordType = (typeof ADDRESS_RECORD_TYPES)[number];
 
 /** Both address families serve the same name; neither may retain a foreign target. */
 export function isAddressRecordType(type: string): type is AddressRecordType {
@@ -109,22 +112,30 @@ export type DomainConnectSessionRecordType = (typeof DOMAIN_CONNECT_TEMPLATE_TYP
 
 /** Every connect mechanism, spelled as the database's `ConnectTier` enum
  * (apps/web lib/one-click-records.ts indexes TIER_WRITABLE_TYPES with that
- * enum, so a new tier fails to compile until its row exists here). */
-export type ConnectWriteTier =
-  | "cloudflare_oauth"
-  | "porkbun_dns_connect"
-  | "digitalocean_oauth"
-  | "hostinger_oauth"
-  | "spaceship_api_key"
-  | "ovh_consent"
-  | "dynadot_oauth"
-  | "netlify_oauth"
-  | "namecheap_oauth"
-  | "gandi_api_key"
-  | "infomaniak_api_key"
-  | "ionos_api_key"
-  | "domain_connect"
-  | "manual";
+ * enum, so a new tier fails to compile until its row exists here). A runtime
+ * list as well as a type: the `/api/v1` wire publishes these names as
+ * `oneClickVia` (domains/check) and `completedVia` (session reads), through
+ * core schemas.ts `zConnectMechanism`. */
+export const CONNECT_WRITE_TIERS = [
+  "cloudflare_oauth",
+  "porkbun_dns_connect",
+  "digitalocean_oauth",
+  "hostinger_oauth",
+  "spaceship_api_key",
+  "ovh_consent",
+  "dynadot_oauth",
+  "netlify_oauth",
+  "namecheap_oauth",
+  "gandi_api_key",
+  "infomaniak_api_key",
+  "ionos_api_key",
+  "route53_api_key",
+  "googleclouddns_service_account",
+  "namecom_api_key",
+  "domain_connect",
+  "manual",
+] as const;
+export type ConnectWriteTier = (typeof CONNECT_WRITE_TIERS)[number];
 
 /**
  * THE type x tier matrix: which accepted types each connect mechanism writes.
@@ -163,6 +174,18 @@ export type ConnectWriteTier =
  *   - ionos_api_key: the five types the IONOS adapter (core ionos.ts) creates
  *     as `{name, type, content, ttl?, prio?}`. IONOS also takes SRV, CAA, NS and
  *     more, but they stay guided until the adapter explicitly supports them.
+ *   - route53_api_key: the five types the Route 53 adapter (core route53.ts)
+ *     writes as record sets in one change batch. Route 53 also takes SRV, CAA,
+ *     NS and more, but they stay guided until the adapter explicitly supports
+ *     them.
+ *   - googleclouddns_service_account: the five types the Google Cloud DNS
+ *     adapter (core googleclouddns.ts) sends as record sets in one Change.
+ *     Cloud DNS also takes SRV, CAA and more, but they stay guided until the
+ *     adapter explicitly supports them.
+ *   - namecom_api_key: the five types the name.com adapter (core namecom.ts)
+ *     creates one record at a time as `{host, type, answer, ttl, priority?}`.
+ *     name.com also takes ANAME, NS and SRV, but they stay guided until the
+ *     adapter explicitly supports them.
  *   - domain_connect: only what a published template contains. Membership is
  *     necessary, not sufficient: recipes.ts must still match a template.
  *   - manual: the user adds the records by hand, so every accepted type.
@@ -180,6 +203,9 @@ export const TIER_WRITABLE_TYPES: Readonly<Record<ConnectWriteTier, readonly Rec
   gandi_api_key: ["A", "AAAA", "CNAME", "TXT", "MX"],
   infomaniak_api_key: ["A", "AAAA", "CNAME", "TXT", "MX"],
   ionos_api_key: ["A", "AAAA", "CNAME", "TXT", "MX"],
+  route53_api_key: ["A", "AAAA", "CNAME", "TXT", "MX"],
+  googleclouddns_service_account: ["A", "AAAA", "CNAME", "TXT", "MX"],
+  namecom_api_key: ["A", "AAAA", "CNAME", "TXT", "MX"],
   domain_connect: DOMAIN_CONNECT_TEMPLATE_TYPES,
   manual: RECORD_TYPES,
 };
@@ -229,6 +255,21 @@ export function isInfomaniakWritable(type: string): type is RecordType {
 /** True when `type` is writable by the IONOS API-key connect (core ionos.ts). */
 export function isIonosWritable(type: string): type is RecordType {
   return tierCanWrite("ionos_api_key", type);
+}
+
+/** True when `type` is writable by the Route 53 access-key connect (core route53.ts). */
+export function isRoute53Writable(type: string): type is RecordType {
+  return tierCanWrite("route53_api_key", type);
+}
+
+/** True when `type` is writable by the Google Cloud DNS service-account connect (core googleclouddns.ts). */
+export function isGoogleCloudDnsWritable(type: string): type is RecordType {
+  return tierCanWrite("googleclouddns_service_account", type);
+}
+
+/** True when `type` is writable by the name.com API-token connect (core namecom.ts). */
+export function isNamecomWritable(type: string): type is RecordType {
+  return tierCanWrite("namecom_api_key", type);
 }
 
 /** True when `type` is writable by the OVHcloud consent connect (core ovh.ts). */
@@ -360,8 +401,17 @@ export const DOMAIN_CONNECT_TEMPLATE_TTL = 3600;
  *     a value added to an existing LiveDNS set leaves that set's TTL as it is
  *     (gandi.ts), so `existingSetKeepsItsTtl` says so on the approval.
  *     Infomaniak's 300..86400 (infomaniak.ts) the same way: it only ever
- *     creates a record, so one already in the zone keeps its own TTL.
+ *     creates a record, so one already in the zone keeps its own TTL. Its API
+ *     requires a TTL, so a record that requests none is sent `unrequested`.
  *     IONOS's 300..86400 (ionos.ts) the same way, for the same reason.
+ *     Route 53's 60..86400 (route53.ts): a new set gets the clamped TTL (300
+ *     when none is requested, the API requires one), and a TXT value added to
+ *     an existing set keeps that set's TTL.
+ *     Google Cloud DNS's 60..86400 (googleclouddns.ts): OUR window, the same
+ *     as Route 53's (Cloud DNS publishes no floor); a new set gets the
+ *     clamped TTL (300 when none is requested), a TXT set we extend keeps its own.
+ *     name.com's 300..86400 (namecom.ts): 300 is name.com's own floor ("a
+ *     minimum TTL of 300"), and a record that requests none is sent 300.
  *   - `fixed`: the writer sends its own TTL, whatever was requested:
  *     Cloudflare's create CLOUDFLARE_CREATE_TTL, every Domain Connect template
  *     record DOMAIN_CONNECT_TEMPLATE_TTL. An SPF is the exception on both: it
@@ -375,7 +425,15 @@ export const DOMAIN_CONNECT_TEMPLATE_TTL = 3600;
  */
 export type TierTtlRule =
   | { kind: "requested"; existingSetKeepsItsTtl: boolean }
-  | { kind: "clamped"; min: number; max: number; existingSetKeepsItsTtl: boolean }
+  | {
+      kind: "clamped";
+      min: number;
+      max: number;
+      existingSetKeepsItsTtl: boolean;
+      /** The TTL sent when the record requests none, for an API that requires
+       * one (Infomaniak). Absent: nothing is sent and the provider decides. */
+      unrequested?: number;
+    }
   | {
       kind: "fixed";
       ttl: number;
@@ -409,15 +467,56 @@ export const TIER_TTL_RULES: Readonly<Record<ConnectWriteTier, TierTtlRule>> = {
   // /docs/livedns/, "Domain's records"). Sent only when the set is new: adding
   // a value to an existing set PATCHes `add_rrset_values` with no TTL.
   gandi_api_key: { kind: "clamped", min: 300, max: 2592000, existingSetKeepsItsTtl: true },
-  // Infomaniak's record `ttl`. TODO(scope): T-26867: 300..86400 is a
-  // conservative window, not a documented one; a live create must confirm
-  // the real bounds before the flag is turned on. Sent only when requested.
-  infomaniak_api_key: { kind: "clamped", min: 300, max: 86400, existingSetKeepsItsTtl: true },
+  // Infomaniak's record `ttl` is REQUIRED, 60..86400 (developer.infomaniak.com
+  // /docs/api/post/2/zones/{zone}/records, read 2026-12-14; pinned by
+  // infomaniak-contract.test.ts). The floor stays at a conservative 300, inside
+  // the documented window; a record that requests none is sent the
+  // reference's own example value, 3600, and the approval shows it.
+  infomaniak_api_key: {
+    kind: "clamped",
+    min: 300,
+    max: 86400,
+    existingSetKeepsItsTtl: true,
+    unrequested: 3600,
+  },
   // IONOS's record `ttl` (DNS API 1.0.2: "recommended 3600"). TODO(scope):
   // T-27105: 300..86400 is a conservative window, not a documented one; a live
   // create must confirm the real bounds before the flag is turned on. Sent
   // only when requested.
   ionos_api_key: { kind: "clamped", min: 300, max: 86400, existingSetKeepsItsTtl: true },
+  // Route 53's record set `TTL` (API Reference, ResourceRecordSet; required on
+  // every non-alias set, "Valid Range: Minimum value of 0. Maximum value of
+  // 2147483647"). 60..86400 is OUR window, not a provider one (Spaceship's
+  // floor, IONOS's ceiling): a day keeps a mistake short-lived.
+  route53_api_key: {
+    kind: "clamped",
+    min: 60,
+    max: 86400,
+    existingSetKeepsItsTtl: true,
+    unrequested: 300,
+  },
+  // Cloud DNS's ResourceRecordSet `ttl` ("Number of seconds that this
+  // ResourceRecordSet can be cached by resolvers"; no bound published).
+  // 60..86400 is OUR window, the same as Route 53's: a day keeps a mistake
+  // short-lived. A TXT set we add a value to keeps its own TTL.
+  googleclouddns_service_account: {
+    kind: "clamped",
+    min: 60,
+    max: 86400,
+    existingSetKeepsItsTtl: true,
+    unrequested: 300,
+  },
+  // name.com's `ttl` (Core API, Record: "name.com allows a minimum TTL of
+  // 300, or 5 minutes"; no maximum published). 86400 is OUR ceiling, the same
+  // as Route 53's. Each record is created on its own, so one already in the
+  // zone keeps its own TTL.
+  namecom_api_key: {
+    kind: "clamped",
+    min: 300,
+    max: 86400,
+    existingSetKeepsItsTtl: true,
+    unrequested: 300,
+  },
   domain_connect: {
     kind: "fixed",
     ttl: DOMAIN_CONNECT_TEMPLATE_TTL,
@@ -434,7 +533,8 @@ export const TIER_TTL_RULES: Readonly<Record<ConnectWriteTier, TierTtlRule>> = {
 export function writtenTtl(tier: ConnectWriteTier, ttl: number | undefined): number | null {
   const rule = TIER_TTL_RULES[tier];
   if (rule.kind === "fixed") return rule.ttl;
-  if (rule.kind === "domain_wide" || ttl === undefined) return null;
+  if (rule.kind === "domain_wide") return null;
+  if (ttl === undefined) return rule.kind === "clamped" ? (rule.unrequested ?? null) : null;
   if (rule.kind === "clamped") return Math.min(rule.max, Math.max(rule.min, ttl));
   return ttl;
 }

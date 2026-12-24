@@ -116,7 +116,8 @@ test("record bodies are named relative to the registered zone, apex as '.', prio
     { type: "AAAA", host: "v6", value: "2001:db8::1" },
   ]);
   assert.deepEqual(bodies, [
-    { source: "app", type: "CNAME", target: "Target.Example.NET" },
+    // No TTL requested: the reference requires one, so the documented 3600 goes.
+    { source: "app", type: "CNAME", target: "Target.Example.NET", ttl: 3600 },
     // TXT unquoted, case kept; a TTL under the 300 s floor is raised to it.
     {
       source: "_dodomain-challenge.app",
@@ -127,11 +128,11 @@ test("record bodies are named relative to the registered zone, apex as '.', prio
     // Over the 86400 s ceiling is lowered to it.
     { source: "app", type: "MX", target: "10 mx.example.net", ttl: 86_400 },
     { source: "www.app", type: "A", target: "192.0.2.10", ttl: 600 },
-    { source: "v6.app", type: "AAAA", target: "2001:db8::1" },
+    { source: "v6.app", type: "AAAA", target: "2001:db8::1", ttl: 3600 },
   ]);
   assert.deepEqual(
     infomaniakRecordBodies("customer.com", [{ type: "TXT", host: "@", value: "v=spf1 -all" }]),
-    [{ source: ".", type: "TXT", target: "v=spf1 -all" }],
+    [{ source: ".", type: "TXT", target: "v=spf1 -all", ttl: 3600 }],
   );
   // The same record asked twice is one body.
   assert.equal(infomaniakRecordBodies("customer.com", [cname, cname]).length, 1);
@@ -289,6 +290,7 @@ test("an apply against the MOCK API only creates records and leaves every existi
     source: "app",
     type: "CNAME",
     target: "target.example.net",
+    ttl: 3600,
   });
   assert.deepEqual(mock.calls[3]!.body, {
     source: ".",

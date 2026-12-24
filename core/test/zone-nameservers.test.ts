@@ -179,3 +179,53 @@ test("an injected resolver without a parent seam keeps read-back on the recursiv
   });
   assert.deepEqual(pinnedServers(authority.authoritative), ["192.0.2.1", "192.0.2.2"]);
 });
+
+test(
+  "the default builder looks every NS name's address up at once, reports each in servers, and keeps verification's pin on the first three",
+  { timeout: 5000 },
+  async () => {
+    const hosts = ["ns1.as207960.net", "ns2.as207960.net", "ns3.as207960.net", "ns4.as207960.net"];
+    // Every address lookup waits until all four have STARTED: a builder that
+    // looked them up one after another would never get past the first (and the
+    // test's timeout would fail it), which is the 2026-12-14 stall in miniature.
+    let started = 0;
+    let releaseAll: () => void = () => {};
+    const allStarted = new Promise<void>((resolve) => (releaseAll = resolve));
+    const fail = async (): Promise<never> => {
+      throw Object.assign(new Error("unexpected lookup"), { code: "EUNEXPECTED" });
+    };
+    const resolver: DnsResolver = {
+      resolveNs: async (host) => {
+        if (host === "dc.mrneon.online") return hosts;
+        throw Object.assign(new Error(NODATA), { code: NODATA });
+      },
+      resolve4: async (host) => {
+        started += 1;
+        if (started === hosts.length) releaseAll();
+        await allStarted;
+        if (host === "ns2.as207960.net")
+          throw Object.assign(new Error("timeout"), { code: "ETIMEOUT" });
+        return [`192.0.2.${host.slice(2, 3)}`];
+      },
+      resolve6: fail,
+      resolveCname: async () => [],
+      resolveMx: fail,
+      resolveTxt: fail,
+      resolveCaa: fail,
+    };
+    const authority = await resolveZoneAuthority("dc.mrneon.online", {
+      resolver,
+      authoritativeNsLimit: 8,
+    });
+    assert.equal(authority.authoritative.kind, "resolver");
+    if (authority.authoritative.kind !== "resolver") return;
+    assert.deepEqual(authority.authoritative.servers, [
+      { host: "ns1.as207960.net", address: "192.0.2.1" },
+      { host: "ns2.as207960.net", address: null, error: "ETIMEOUT" },
+      { host: "ns3.as207960.net", address: "192.0.2.3" },
+      { host: "ns4.as207960.net", address: "192.0.2.4" },
+    ]);
+    // Verification's pin is unchanged: the first three NS names that resolved.
+    assert.deepEqual(pinnedServers(authority.authoritative), ["192.0.2.1", "192.0.2.3"]);
+  },
+);

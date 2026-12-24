@@ -149,6 +149,9 @@ export interface KeylessSessionInfo {
   claimUrl: string;
   /** One sentence on what claiming unlocks. */
   unlock: string;
+  /** What to do next, with the claim link in it: give the link to the person
+   * the app is for, never to an end customer. */
+  nextStep: string;
   docs: string;
 }
 
@@ -178,6 +181,7 @@ export interface KeylessStatus {
   allowance: KeylessAllowance;
   claimUrl: string;
   unlock: string;
+  nextStep: string;
   docs: string;
   /** ISO 8601 datetime. */
   createdAt: string;
@@ -298,10 +302,20 @@ export interface IntegratorSession {
   /** Lifecycle state, e.g. "pending" / "verified" / "expired". Do NOT infer
    * expiry from this — read `expired`. */
   status: string;
-  /** 1 = Cloudflare one-click, 2 = Domain Connect, 3 = manual. `null` together
-   * with `detectedProvider` means detection has not run yet — never a failure. */
+  /** The DETECTION route, frozen when detect ran: 1 = Cloudflare, 2 = the
+   * provider speaks Domain Connect, 3 = guided. NOT how the session completed: a
+   * domain DoDomain connects through the provider's own API (Hostinger,
+   * Porkbun, ...) stays 3. Read `completedVia` for that. `null` together with
+   * `detectedProvider` means detection has not run yet — never a failure. */
   tier: number | null;
   detectedProvider: string | null;
+  /** How a `verified` session got its records: the one-click mechanism that
+   * connected it (e.g. `"hostinger_oauth"`, `"cloudflare_oauth"`,
+   * `"domain_connect"`), or `"manual"` when none was used. `null` until the
+   * session verifies. Read off the attempt log: a user who starts a one-click,
+   * abandons the provider's tab and then adds the records by hand reads as that
+   * one-click. */
+  completedVia: ConnectMechanism | null;
   /** The connection id once the session finalized; null until then. */
   connectionId: string | null;
   createdAt: string;
@@ -378,9 +392,34 @@ export interface ListAppsResult {
 
 // ── Domains ─────────────────────────────────────────────────────────────────
 
-/** Which connect flow a domain qualifies for: 1 = Cloudflare one-click,
- * 2 = Domain Connect one-click, 3 = manual records. */
+/** The connect route detection chose for a domain: 1 = Cloudflare (OAuth
+ * one-click), 2 = the provider speaks Domain Connect (one-click only where it
+ * serves DoDomain's templates), 3 = guided. It is NOT the answer to "is this
+ * one-click": a provider DoDomain connects through its own API (Hostinger,
+ * Porkbun, Spaceship, ...) is 3. Read `oneClickAvailable` / `oneClickVia`. */
 export type DetectionTier = 1 | 2 | 3;
+
+/** A connect mechanism: how records get written. `"manual"` is the user adding
+ * them by hand; every other value is a one-click (`"cloudflare_oauth"`,
+ * `"domain_connect"`, or a provider's own integration). */
+export type ConnectMechanism =
+  | "cloudflare_oauth"
+  | "porkbun_dns_connect"
+  | "digitalocean_oauth"
+  | "hostinger_oauth"
+  | "spaceship_api_key"
+  | "ovh_consent"
+  | "dynadot_oauth"
+  | "netlify_oauth"
+  | "namecheap_oauth"
+  | "gandi_api_key"
+  | "infomaniak_api_key"
+  | "ionos_api_key"
+  | "route53_api_key"
+  | "googleclouddns_service_account"
+  | "namecom_api_key"
+  | "domain_connect"
+  | "manual";
 
 /** How the connect flow will be driven for the detected provider. */
 export type DetectionMethod = "oauth" | "domain-connect" | "guided";
@@ -436,6 +475,10 @@ export interface CheckDomainResult {
    * means the provider speaks Domain Connect (IONOS does, and serves none, so
    * `false`). Fails closed. One-click is included on every plan. */
   oneClickAvailable: boolean;
+  /** WHICH one-click `oneClickAvailable` means: `null` exactly when it is
+   * `false`, else the mechanism (`"cloudflare_oauth"`, `"domain_connect"`, or
+   * the provider's own integration such as `"hostinger_oauth"`). */
+  oneClickVia: Exclude<ConnectMechanism, "manual"> | null;
 }
 
 // ── Webhook endpoints ───────────────────────────────────────────────────────

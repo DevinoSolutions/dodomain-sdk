@@ -4,7 +4,7 @@
 // types.ts (naming batch 3) so the Domain Connect protocol types
 // (domain-connect-types.ts) are not mistaken for the verify vocabulary.
 
-import type { RecordType } from "./record-capabilities.ts";
+import type { AddressRecordType, RecordType } from "./record-capabilities.ts";
 
 /** One outcome vocabulary for the engine, REST schema and generated OpenAPI. */
 export const VERIFICATION_OUTCOMES = [
@@ -34,6 +34,12 @@ export interface ExpectedRecord {
    * preference no longer "verifies". Absent on non-MX types.
    */
   priority?: number;
+}
+
+/** One published A or AAAA answer, named with its family. */
+export interface AddressRecordValue {
+  type: AddressRecordType;
+  value: string;
 }
 
 export interface VerificationResult {
@@ -70,4 +76,11 @@ export interface VerificationResult {
   authoritativeError?: string;
   /** DNS error code when the public-resolver lookup itself failed. Informational only — never gates `present`. */
   publicError?: string;
+  /**
+   * Only on outcome "address_conflict": the A/AAAA answers the zone's own
+   * nameservers publish at this name that were NOT requested (both families),
+   * verbatim. These are what the person has to delete (typically a registrar
+   * parking address or a previous host); waiting never removes them.
+   */
+  conflictingAddresses?: AddressRecordValue[];
 }
