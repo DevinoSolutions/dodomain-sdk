@@ -65,6 +65,9 @@ import type { ExpectedRecord } from "./verify-types.ts";
 /** The label RFC 8555 §8.4 fixes for DNS-01 challenge records. */
 const ACME_CHALLENGE_LABEL = "_acme-challenge";
 
+/** A name nobody publishes: whatever answers here comes from a wildcard record. */
+const WILDCARD_PROBE_LABEL = "_dodomain-wildcard-probe";
+
 type ReadOutcome<T> =
   | { kind: "answers"; answers: T }
   | { kind: "absent" }
@@ -191,6 +194,24 @@ async function caaAdvisoryFor(
   return null;
 }
 
+/**
+ * True when `values`, read at the challenge name, are only what a wildcard
+ * (`*.customer.com`) answers for every name below `fqdn`. Nobody left those
+ * behind, and a certificate authority's own record at the challenge name
+ * overrides the wildcard, so there is nothing to remove.
+ */
+async function answersComeFromAWildcard(
+  fqdn: string,
+  values: string[],
+  resolve: (name: string) => Promise<string[]>,
+): Promise<ReadOutcome<boolean>> {
+  const probe = await read(() => resolve(`${WILDCARD_PROBE_LABEL}.${fqdn}`));
+  if (probe.kind === "error") return probe;
+  if (probe.kind === "absent") return { kind: "answers", answers: false };
+  const elsewhere = new Set(probe.answers);
+  return { kind: "answers", answers: values.every((value) => elsewhere.has(value)) };
+}
+
 async function acmeChallengeAdvisoryFor(
   fqdn: string,
   authoritative: DnsResolver,
@@ -205,6 +226,13 @@ async function acmeChallengeAdvisoryFor(
     return unchecked(fqdn, challengeName, `challenge CNAME lookup ${cname.code}`);
   }
   if (cname.kind === "answers" && cname.answers.length > 0) {
+    const wildcard = await answersComeFromAWildcard(fqdn, cname.answers, (name) =>
+      authoritative.resolveCname(name),
+    );
+    if (wildcard.kind === "error") {
+      return unchecked(fqdn, challengeName, `wildcard CNAME lookup ${wildcard.code}`);
+    }
+    if (wildcard.kind === "answers" && wildcard.answers) return null;
     return {
       code: "stale_acme_challenge",
       severity: "warning",
@@ -222,6 +250,13 @@ async function acmeChallengeAdvisoryFor(
   if (txt.kind === "absent") return null;
   const values = txt.answers.map((parts) => parts.join(""));
   if (values.length === 0) return null;
+  const wildcard = await answersComeFromAWildcard(fqdn, values, async (name) =>
+    (await authoritative.resolveTxt(name)).map((parts) => parts.join("")),
+  );
+  if (wildcard.kind === "error") {
+    return unchecked(fqdn, challengeName, `wildcard TXT lookup ${wildcard.code}`);
+  }
+  if (wildcard.kind === "answers" && wildcard.answers) return null;
   return {
     code: "stale_acme_challenge",
     severity: "warning",
@@ -260,6 +295,8 @@ export async function detectTlsIssuanceAdvisories(
     ),
   ].sort();
 
+  const requested = new Set(records.map((r) => canonicalHost(r.fqdn)));
+
   const perHost = await Promise.all(
     hosts.map(async (host): Promise<TlsIssuanceAdvisory[]> => {
       const { zone, publicResolver, authoritative } = await resolveZoneAuthority(host, deps);
@@ -273,7 +310,10 @@ export async function detectTlsIssuanceAdvisories(
         publicResolver,
         tlsIssuerCa,
       );
-      const acme = await acmeChallengeAdvisoryFor(host, authoritative.resolver);
+      // A challenge record the integrator asked for is not a leftover: never "remove it".
+      const acme = requested.has(`${ACME_CHALLENGE_LABEL}.${host}`)
+        ? null
+        : await acmeChallengeAdvisoryFor(host, authoritative.resolver);
       return [caa, acme].filter((a): a is TlsIssuanceAdvisory => a !== null);
     }),
   );

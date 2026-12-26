@@ -424,6 +424,21 @@ test("zConnectionFailedPayload (dns_drift arm) requires fqdn + the failing recor
   );
 });
 
+test("a dns_drift payload may name the newer connection that replaced it, and a receiver that never heard of the field sees the old contract", () => {
+  const drift = {
+    domain: "acme.com",
+    sessionId: "s1",
+    connectionId: "c1",
+    fqdn: "acme.com",
+    reason: "dns_drift" as const,
+    scope: "connection" as const,
+    records: [{ fqdn: "www.acme.com", type: "CNAME" }],
+  };
+  assert.ok(!("replacedByConnectionId" in zConnectionFailedPayload.parse(drift)));
+  const parsed = zConnectionFailedPayload.parse({ ...drift, replacedByConnectionId: "c2" });
+  assert.deepEqual(parsed, { ...drift, replacedByConnectionId: "c2" });
+});
+
 // #45: `scope` is the machine-readable axis, pinned to its arm — an emitter
 // cannot ship a drift event labelled session-scoped (or vice versa), which is
 // exactly the mis-scoped handling the additive field exists to prevent.

@@ -16,6 +16,10 @@ for (const [type, other, value, foreign] of [
   ["A", "AAAA", "192.0.2.1", "2001:db8::9"],
   ["AAAA", "A", "2001:db8::1", "192.0.2.9"],
   ["A", "A", "192.0.2.1", "192.0.2.9"],
+  // Cloudflare refuses a CNAME beside an address, whichever came first.
+  ["CNAME", "A", "edge.saas.example", "192.0.2.9"],
+  ["CNAME", "AAAA", "edge.saas.example", "2001:db8::9"],
+  ["A", "CNAME", "192.0.2.1", "old-host.example"],
 ] as const) {
   test(`Cloudflare refuses ${type} beside foreign ${other} before any batch write`, async () => {
     const creates: CreateCall[] = [];
@@ -40,11 +44,37 @@ for (const [type, other, value, foreign] of [
     assert.equal(result.allLive, false);
     assert.equal(result.results[1]!.present, true, "existing Cloudflare CONFLICT outcome");
     assert.equal(result.results[1]!.match, false);
+    assert.equal(result.results[1]!.actual, foreign);
     assert.deepEqual(creates, []);
     assert.deepEqual(updates, []);
-    assert.deepEqual(lists.sort(), ["A:www.customer.com", "AAAA:www.customer.com"].sort());
+    const looked = type === "CNAME" ? ["A", "AAAA"] : ["A", "AAAA", "CNAME"];
+    assert.deepEqual(
+      lists.sort(),
+      looked.map((t) => `${t}:www.customer.com`),
+    );
   });
 }
+
+test("an address at another name, or a TXT at the same one, is not in the way of a CNAME", async () => {
+  const creates: CreateCall[] = [];
+  const result = await applySessionRecords(
+    [{ type: "CNAME", host: "www", value: "edge.saas.example" }],
+    CTX,
+    fakeDeps({
+      zone: new Map([
+        ["A:other.customer.com", [{ content: "192.0.2.9" }]],
+        ["TXT:www.customer.com", [{ content: "note" }]],
+      ]),
+      live: new Set(["CNAME:www.customer.com"]),
+      createCalls: creates,
+    }),
+  );
+  assert.equal(result.allLive, true);
+  assert.deepEqual(
+    creates.map((r) => r.content),
+    ["edge.saas.example"],
+  );
+});
 
 test("Cloudflare completes a requested dual-family address subset and ignores other names", async () => {
   const creates: CreateCall[] = [];

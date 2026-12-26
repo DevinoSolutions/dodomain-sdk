@@ -92,11 +92,13 @@ const TXT_CHUNK = 255;
  *                  not exist" (a made-up PAT got 403 "Access was denied to this
  *                  resource." from api.gandi.net on 2026-12-12; no 401). Nothing
  *                  was written.
- * - `ownership`    the domain is not a LiveDNS domain this token reaches (404 on
- *                  domain info, or a domain info naming another domain).
+ * - `ownership`    the domain is not a LiveDNS domain this token reaches (404,
+ *                  or another 4xx outside the classes below, on domain info,
+ *                  or a domain info naming another domain).
  * - `rate_limited` Gandi answered 429 (the reference: "1000 requests per minute
  *                  from the same IP address").
- * - `read`         a read failed in transit or with a server error. Nothing was written.
+ * - `read`         a read (the domain info included) failed in transit, timed
+ *                  out or met a server error. Nothing was written.
  * - `unreadable`   the zone answered, but not in a shape we can read with confidence.
  * - `conflict`     existing records would be changed or contradicted, or a set
  *                  appeared between our read and our create (409).
@@ -477,8 +479,11 @@ export async function applyGandiRecords(
   async function json(stage: GandiStage, response: Response): Promise<unknown> {
     try {
       return await response.json();
-    } catch {
-      throw new GandiError(stage);
+    } catch (error) {
+      // A body that is not JSON is the caller's stage. A body cut off in
+      // transit (the timeout firing mid-body, a dropped connection) is a read
+      // that failed: retryable, and nothing was written.
+      throw new GandiError(error instanceof SyntaxError ? stage : "read");
     }
   }
   const domainUrl = (zone: string) => `${liveDns}/domains/${encodeURIComponent(zone)}`;
@@ -505,9 +510,27 @@ export async function applyGandiRecords(
     const zone = apexOf(domain);
     gandiRrsetWrites(domain, input.records, zone);
 
-    const info = zDomainInfo.safeParse(
-      await json("unreadable", await request("ownership", domainUrl(zone))),
-    );
+    let infoResponse: Response;
+    try {
+      infoResponse = await request("read", domainUrl(zone));
+    } catch (error) {
+      // A 4xx outside the credential/scope/rate classes (LiveDNS documents
+      // 404) is a domain this token does not reach. A 5xx, a timeout (a 408
+      // or our own) or a network error says nothing about the domain: it
+      // stays `read`, so the customer is told Gandi could not be reached, not
+      // that it does not manage the domain.
+      if (
+        error instanceof GandiError &&
+        error.stage === "read" &&
+        error.status !== undefined &&
+        error.status >= 400 &&
+        error.status < 500 &&
+        error.status !== 408
+      )
+        throw new GandiError("ownership", error.status);
+      throw error;
+    }
+    const info = zDomainInfo.safeParse(await json("unreadable", infoResponse));
     if (!info.success) throw new GandiError("unreadable");
     if (parseDomain(info.data.fqdn) !== zone) throw new GandiError("ownership");
 

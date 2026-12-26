@@ -91,6 +91,14 @@ function mockNamecom(
         { message: "Not Found", details: "The requested domain does not exist." },
         { status: 404 },
       );
+    const one = /^\/core\/v1\/domains\/([^/]+)\/records\/(\d+)$/.exec(url.pathname);
+    if (one && method === "DELETE") {
+      // DeleteRecord: 204, or 404 when the domain or record is not there.
+      const at = state.findIndex((r) => r.id === Number(one[2]));
+      if (decodeURIComponent(one[1]!) !== zone || at < 0) return notFound();
+      state.splice(at, 1);
+      return new Response(null, { status: 204 });
+    }
     const match = /^\/core\/v1\/domains\/([^/]+)(\/records)?$/.exec(url.pathname);
     if (!match || decodeURIComponent(match[1]!) !== zone) return notFound();
     if (!match[2] && method === "GET")
@@ -324,7 +332,10 @@ test("an existing SPF at the apex stops the whole apply before any write", async
   assert.equal(mock.calls.filter((c) => c.method === "POST").length, 0);
 });
 
-test("a refusal after a write landed is the terminal write stage, and nothing after it is sent", async () => {
+const deletesOf = (mock: ReturnType<typeof mockNamecom>) =>
+  mock.calls.filter((c) => c.method === "DELETE").map((c) => c.url.pathname);
+
+test("a 429 after a write landed deletes it by its id and answers rate_limited, as if nothing was written", async () => {
   let posts = 0;
   const mock = mockNamecom([], {
     override: (call) =>
@@ -334,11 +345,213 @@ test("a refusal after a write landed is the terminal write stage, and nothing af
   });
   const outcome = await apply(mock, SES_SET);
   assert.equal(outcome.ok, false);
-  if (!outcome.ok) {
-    assert.equal(outcome.error.stage, "write");
-    assert.equal(outcome.error.status, 429);
-  }
+  if (outcome.ok) return;
+  // Nothing of ours is left, so the 429 is retryable again.
+  assert.equal(outcome.error.stage, "rate_limited");
+  assert.equal(outcome.error.status, 429);
+  assert.deepEqual(outcome.landed, []);
+  // Nothing after the refused create is sent.
   assert.equal(mock.calls.filter((c) => c.method === "POST").length, 2);
+  assert.deepEqual(deletesOf(mock), ["/core/v1/domains/customer.com/records/1"]);
+  assert.deepEqual(mock.state, []);
+});
+
+test("a refused create mid-set is rolled back newest first and reported as a write that changed nothing", async () => {
+  let posts = 0;
+  const mock = mockNamecom([], {
+    override: (call) =>
+      call.method === "POST" && ++posts === 4
+        ? Response.json({ message: "Bad Request", details: "x" }, { status: 400 })
+        : undefined,
+  });
+  const outcome = await apply(mock, SES_SET);
+  assert.equal(outcome.ok, false);
+  if (outcome.ok) return;
+  assert.deepEqual([outcome.error.stage, outcome.error.status, outcome.landed], ["write", 400, []]);
+  assert.deepEqual(deletesOf(mock), [
+    "/core/v1/domains/customer.com/records/3",
+    "/core/v1/domains/customer.com/records/2",
+    "/core/v1/domains/customer.com/records/1",
+  ]);
+  assert.deepEqual(mock.state, []);
+});
+
+test("a rollback delete that fails keeps the terminal write stage and names every record left", async () => {
+  let posts = 0;
+  const mock = mockNamecom([], {
+    override: (call) => {
+      if (call.method === "POST" && ++posts === 3)
+        return Response.json({ message: "Internal Server Error" }, { status: 500 });
+      if (call.method === "DELETE" && call.url.pathname.endsWith("/records/1"))
+        return Response.json({ message: "Permission denied" }, { status: 403 });
+      return undefined;
+    },
+  });
+  const outcome = await apply(mock, SES_SET);
+  assert.equal(outcome.ok, false);
+  if (outcome.ok) return;
+  assert.deepEqual([outcome.error.stage, outcome.error.status], ["write", 500]);
+  // The SPF (index 0) is still in the zone; the first DKIM CNAME was removed.
+  assert.deepEqual(outcome.landed, [0]);
+  assert.equal(deletesOf(mock).length, 2, "every delete is tried, a failure stops none");
+  assert.deepEqual(
+    mock.state.map((r) => r.id),
+    [1],
+  );
+  assertNoCredential(outcome);
+});
+
+test("the rollback never deletes a record the zone held before the apply, whatever a create answered", async () => {
+  const before = [
+    { host: "", type: "TXT", answer: "google-site-verification=keep" },
+    { host: "www", type: "CNAME", answer: "customer.com" },
+  ];
+  let posts = 0;
+  const mock = mockNamecom(before, {
+    override: (call) => {
+      if (call.method !== "POST") return undefined;
+      posts += 1;
+      // The first create lands, but its answer names a record that was already
+      // in the zone (id 1); the second lands normally; the third fails.
+      if (posts === 1) {
+        mock.state.push({
+          ...mock.state[0]!,
+          id: 900,
+          answer: "v=spf1 include:amazonses.com ~all",
+        });
+        return Response.json({ ...mock.state[0]!, id: 1 });
+      }
+      if (posts === 3) return Response.json({ message: "Bad Request" }, { status: 400 });
+      return undefined;
+    },
+  });
+  const outcome = await apply(mock, SES_SET);
+  assert.equal(outcome.ok, false);
+  if (outcome.ok) return;
+  assert.equal(outcome.error.stage, "write");
+  assert.deepEqual(outcome.landed, [0]);
+  // Only the second create (id 3, the one name.com returned for it) was deleted.
+  assert.deepEqual(deletesOf(mock), ["/core/v1/domains/customer.com/records/3"]);
+  assert.deepEqual(
+    mock.state.map((r) => r.id),
+    [1, 2, 900],
+  );
+});
+
+test("an existing id the list spells as a string still guards that record from the rollback", async () => {
+  let posts = 0;
+  const mock = mockNamecom([{ host: "", type: "TXT", answer: "keep" }], {
+    override: (call) => {
+      if (call.method === "GET" && call.url.pathname.endsWith("/records"))
+        return Response.json({
+          records: mock.state.map((r) => ({ ...r, id: String(r.id) })),
+          totalCount: mock.state.length,
+          from: 1,
+          to: mock.state.length,
+        });
+      if (call.method !== "POST") return undefined;
+      posts += 1;
+      if (posts === 1) {
+        mock.state.push({ ...mock.state[0]!, id: 900 });
+        // The create's answer names the existing record's id (1) as a number.
+        return Response.json({ ...mock.state[0]!, id: 1 });
+      }
+      return Response.json({ message: "Bad Request" }, { status: 400 });
+    },
+  });
+  const outcome = await apply(mock, SES_SET);
+  assert.deepEqual(outcome.ok ? null : [outcome.error.stage, outcome.landed], ["write", [0]]);
+  assert.deepEqual(deletesOf(mock), []);
+  assert.deepEqual(
+    mock.state.map((r) => r.id),
+    [1, 900],
+  );
+});
+
+test("a listed record without an id makes the rollback delete nothing, and two creates sharing an id are never deleted", async () => {
+  // A record the list names without an id: any create's id could be that record's.
+  let posts = 0;
+  const noId = mockNamecom([{ host: "", type: "TXT", answer: "keep" }], {
+    override: (call) => {
+      if (call.method === "GET" && call.url.pathname.endsWith("/records"))
+        return Response.json({
+          records: noId.state.map(({ id: _id, ...rest }) => rest),
+          totalCount: noId.state.length,
+          from: 1,
+          to: noId.state.length,
+        });
+      return call.method === "POST" && ++posts === 2
+        ? Response.json({ message: "Bad Request" }, { status: 400 })
+        : undefined;
+    },
+  });
+  const a = await apply(noId, SES_SET);
+  assert.deepEqual(a.ok ? null : [a.error.stage, a.landed], ["write", [0]]);
+  assert.deepEqual(deletesOf(noId), []);
+
+  // Two creates answered with one id: one delete could not remove both.
+  let creates = 0;
+  const shared = mockNamecom([], {
+    override: (call) => {
+      if (call.method !== "POST") return undefined;
+      creates += 1;
+      if (creates === 3) return Response.json({ message: "Bad Request" }, { status: 400 });
+      const sent = call.body as { host: string; type: string; answer: string };
+      shared.state.push({
+        id: 100 + creates,
+        domainName: "customer.com",
+        fqdn: "x.",
+        ttl: 300,
+        ...sent,
+      });
+      return Response.json({ id: 55, domainName: "customer.com", ...sent });
+    },
+  });
+  const b = await apply(shared, SES_SET);
+  assert.deepEqual(b.ok ? null : [b.error.stage, b.landed], ["write", [0, 1]]);
+  assert.deepEqual(deletesOf(shared), []);
+  assert.equal(shared.state.length, 2);
+});
+
+test("a create whose answer carries no usable id is never deleted, and is named as left", async () => {
+  let posts = 0;
+  const mock = mockNamecom([], {
+    override: (call) => {
+      if (call.method !== "POST") return undefined;
+      posts += 1;
+      if (posts === 2) {
+        mock.state.push({
+          id: 77,
+          domainName: "customer.com",
+          fqdn: "x.customer.com.",
+          ttl: 300,
+          ...(call.body as { host: string; type: string; answer: string }),
+        });
+        return Response.json({ domainName: "customer.com" });
+      }
+      return posts === 3
+        ? Response.json({ message: "Rate Limit Exceeded" }, { status: 429 })
+        : undefined;
+    },
+  });
+  const outcome = await apply(mock, SES_SET);
+  assert.equal(outcome.ok, false);
+  if (outcome.ok) return;
+  assert.deepEqual(
+    [outcome.error.stage, outcome.error.status, outcome.landed],
+    ["write", 429, [1]],
+  );
+  assert.deepEqual(deletesOf(mock), ["/core/v1/domains/customer.com/records/1"]);
+  assert.deepEqual(
+    mock.state.map((r) => r.id),
+    [77],
+  );
+});
+
+test("an apply that succeeds never sends DeleteRecord or UpdateRecord", async () => {
+  const mock = mockNamecom([{ host: "", type: "TXT", answer: "google-site-verification=keep" }]);
+  assert.deepEqual(await apply(mock, SES_SET), { ok: true, written: 7 });
+  assert.deepEqual([...new Set(mock.calls.map((c) => c.method))].sort(), ["GET", "POST"]);
 });
 
 test("a session that expired before the first write sends nothing", async () => {

@@ -135,7 +135,7 @@ test("the locale and theme options reach the widget's iframe URL (T-26865), so t
   const src = iframeEl()?.src ?? "";
   assert.ok(src.includes("&locale=de"), src);
   assert.ok(src.includes("&theme=dark"), src);
-  assert.equal(iframeEl()?.getAttribute("title"), "Domain verbinden");
+  assert.equal(iframeEl()?.getAttribute("aria-label"), "Domain verbinden");
 });
 
 test("open() while already open is a no-op — a double-click cannot stack a second modal", () => {

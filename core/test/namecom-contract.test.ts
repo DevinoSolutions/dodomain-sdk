@@ -3,7 +3,9 @@
 //
 //   - the Core API OpenAPI document, "name.com Core API" 1.37.0
 //     (https://docs.name.com/api/v1/namecom.api.yaml): the paths
-//     /core/v1/domains/{domainName} and /core/v1/domains/{domainName}/records,
+//     /core/v1/domains/{domainName}, /core/v1/domains/{domainName}/records
+//     and DeleteRecord's /core/v1/domains/{domainName}/records/{id} (204, the
+//     CreateRecord answer's own `DeleteCreatedRecord` link, `id` an int32),
 //     the `Record`, `DNSCreateRecordBody`, `ListRecordsResponse`,
 //     `PerPageLimit` (1..1000) and the 400/401/403/404/429 error schemas with
 //     their `example` values;
@@ -280,4 +282,77 @@ test("the requests are the documented ones: GetDomain, ListRecords with perPage 
     answer: "10.0.0.1",
     ttl: 300,
   });
+});
+
+/** A documented zone with two creates: the first answers the documented
+ * `Record` with its server-assigned `id`, the second answers `createStatus`,
+ * and DeleteRecord answers `deleteStatus` (204 when it succeeds). */
+function twoCreates(createStatus: number, deleteStatus: number) {
+  const calls: string[] = [];
+  let posts = 0;
+  const fetcher = async (input: string | URL | Request, init?: RequestInit) => {
+    const url = new URL(input instanceof Request ? input.url : input.toString());
+    const method = init?.method ?? "GET";
+    calls.push(`${method} ${url.pathname}`);
+    if (method === "DELETE")
+      return deleteStatus === 204
+        ? new Response(null, { status: 204 })
+        : Response.json(ERRORS[deleteStatus], { status: deleteStatus });
+    if (method === "POST") {
+      posts += 1;
+      if (posts === 2) return Response.json(ERRORS[createStatus], { status: createStatus });
+      return Response.json({ id: 12345, domainName: "example.org", ...JSON.parse(sentBody(init)) });
+    }
+    if (url.pathname.endsWith("/records"))
+      return Response.json({ records: [], totalCount: 0, from: 0, to: 0 });
+    return Response.json({ domainName: "example.org" });
+  };
+  const apply = () =>
+    applyNamecomRecords(
+      {
+        credentials: { username: "janedoe", token: "tok_12345" },
+        domain: "example.org",
+        records: [
+          { type: "A", host: "www", value: "10.0.0.1" },
+          { type: "TXT", host: "@", value: "dodomain-verify=abc" },
+        ],
+        expiresAt: new Date(Date.now() + 3_600_000),
+      },
+      fetcher,
+    );
+  return { calls, apply };
+}
+
+test("a refused second create deletes the first by its documented id (204) and answers as if nothing was written", async () => {
+  for (const [status, stage] of [
+    [400, "write"],
+    [401, "credentials"],
+    [403, "scope"],
+    [429, "rate_limited"],
+    [500, "write"],
+  ] as const) {
+    const { calls, apply } = twoCreates(status, 204);
+    const outcome = await apply();
+    assert.equal(outcome.ok, false);
+    if (outcome.ok) continue;
+    assert.deepEqual(
+      [outcome.error.stage, outcome.error.status, outcome.landed],
+      [stage, status, []],
+    );
+    assert.deepEqual(calls.slice(-1), ["DELETE /core/v1/domains/example.org/records/12345"]);
+  }
+});
+
+test("a documented refusal of the rollback's DeleteRecord keeps the write stage and names the record left", async () => {
+  for (const deleteStatus of [401, 403, 429, 500]) {
+    const { apply } = twoCreates(400, deleteStatus);
+    const outcome = await apply();
+    assert.equal(outcome.ok, false);
+    if (outcome.ok) continue;
+    assert.deepEqual(
+      [outcome.error.stage, outcome.error.status, outcome.landed],
+      ["write", 400, [0]],
+    );
+    assert.doesNotMatch(outcome.error.message, /Unauthorized|Permission|Rate Limit|Internal/);
+  }
 });

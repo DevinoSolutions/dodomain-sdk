@@ -220,7 +220,8 @@ export function showDoDomain(opts: ShowDoDomainOptions): DoDomainHandle {
     `?${EMBED_PARAM}=${EMBED_VALUE}&${ORIGIN_PARAM}=${encodeURIComponent(window.location.origin)}` +
     (opts.theme ? `&${THEME_PARAM}=${opts.theme}` : "") +
     (localeQuery ? `&${localeQuery}` : "");
-  frame.setAttribute("title", frameTitle(locale));
+  // aria-label, not title: browsers show an iframe's title as a tooltip over the sheet.
+  frame.setAttribute("aria-label", frameTitle(locale));
   // Graphite & Pine card: surface-1 + 1px hairline, card radius 14px,
   // level-3 (modal) graphite shadow. The background pre-paints the hosted
   // flow's canvas IN THE HANDED-OVER THEME, so a slow load never flashes the

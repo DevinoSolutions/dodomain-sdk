@@ -120,6 +120,7 @@ const GUIDES: Record<string, ProviderGuide> = {
       "Click Save All Changes, then come back and click Verify.",
     ],
     notes: [
+      "Adding a CNAME on a subdomain, or an A record? Namecheap says to remove old CNAME, A and URL Redirect records with exactly the same Host (for a CNAME, ALIAS records too), because they can conflict. Leave records with any other Host alone.",
       "Namecheap splits CNAME 'Value' without a trailing dot, so enter the target as shown.",
       "Namecheap warns against a CNAME on the bare domain (`@`) because it overrides the domain's mail records. A CNAME belongs on a subdomain.",
       "Namecheap says new host records take up to 30 minutes to be accepted.",
@@ -133,6 +134,8 @@ const GUIDES: Record<string, ProviderGuide> = {
   squarespace: {
     provider: "squarespace",
     label: "Squarespace Domains",
+    // No `discouragesApexCname`, although a note says it: the flag would also
+    // change the docs page's title and description, which are left as they are.
     dashboardUrl: "https://account.squarespace.com/domains/managed/%domain%/dns/dns-settings",
     hostFormat:
       "Enter the subdomain only in Name (older panels label it Host); use `@` for the apex.",
@@ -143,6 +146,8 @@ const GUIDES: Record<string, ProviderGuide> = {
       "Confirm with your password or 2FA code when asked, then come back and click Verify.",
     ],
     notes: [
+      "Adding an A or AAAA record for `www` or the bare domain, or a CNAME for `www`? If Squarespace Defaults is listed, delete it first (the red trash can next to it). This disconnects your Squarespace site from both `www` and the bare domain, and PayPal Payment Links stop working. Keep your email records, such as MX.",
+      "For any other record, such as TXT, leave Squarespace Defaults in place. Squarespace does not accept a CNAME on the bare domain (`@`).",
       "Squarespace has no DNS API, so manual entry is the only path here.",
       "Google Domains customers: every Google Domains registration moved to Squarespace (migration complete 10 July 2024), so this is your DNS panel too, even while the nameservers still say googledomains.com.",
       "Custom records default to a 4-hour TTL; Squarespace says changes can take 24–48 hours to update.",

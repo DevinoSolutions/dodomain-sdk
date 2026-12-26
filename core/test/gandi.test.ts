@@ -373,6 +373,30 @@ const failures: Array<{
       c.url.pathname === PATH ? Response.json({ code: 404 }, { status: 404 }) : undefined,
   },
   {
+    name: "a domain lookup with a server error",
+    stage: "read",
+    status: 503,
+    respond: (c) =>
+      c.url.pathname === PATH ? Response.json({ code: 503 }, { status: 503 }) : undefined,
+  },
+  {
+    name: "a domain lookup that times out",
+    stage: "read",
+    respond: (c) => {
+      if (c.url.pathname === PATH)
+        throw new DOMException("The operation timed out.", "TimeoutError");
+      return undefined;
+    },
+  },
+  {
+    name: "a domain lookup that fails in transit",
+    stage: "read",
+    respond: (c) => {
+      if (c.url.pathname === PATH) throw new TypeError(`fetch failed ${MOCK_TOKEN}`);
+      return undefined;
+    },
+  },
+  {
     name: "domain info naming another domain",
     stage: "ownership",
     respond: (c) =>
@@ -489,7 +513,8 @@ test("a transport exception that quotes the token becomes a fixed-stage error wi
   );
   assert.equal(outcome.ok, false);
   if (outcome.ok) return;
-  assert.equal(outcome.error.stage, "ownership");
+  // Nothing reached Gandi, so nothing says the domain is outside the account.
+  assert.equal(outcome.error.stage, "read");
   assert.equal(String(outcome.error.stack).includes(MOCK_TOKEN), false);
 });
 

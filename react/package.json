@@ -63,7 +63,7 @@
     "react": ">=18"
   },
   "dependencies": {
-    "@dodomain/connect": "^0.4.0"
+    "@dodomain/connect": "^0.4.1"
   },
   "devDependencies": {
     "@size-limit/preset-small-lib": "^14.3.0",

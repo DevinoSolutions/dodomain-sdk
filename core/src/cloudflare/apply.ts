@@ -119,22 +119,34 @@ export async function applySessionRecords(
 
   const results: RecordApplyResult[] = [];
 
-  // Snapshot BOTH families for every requested address name before ANY write,
-  // including a TXT create or SPF merge earlier in the batch.
+  // Snapshot what may stand in the way of every requested address or CNAME before
+  // ANY write, including a TXT create or SPF merge earlier in the batch: both
+  // address families, and the CNAME where an address is requested. Cloudflare
+  // refuses a CNAME beside an A/AAAA in either direction
+  // (https://developers.cloudflare.com/dns/manage-dns-records/troubleshooting/records-with-same-name/),
+  // so without this look the write failed, and so did every retry, with no word
+  // about the old record.
   const requested = records.map((rec) => ({
     name: fqdnFor(rec.host, ctx.domain).replace(/\.$/, "").toLowerCase(),
     type: rec.type,
     value: rec.value,
   }));
-  const addressNames = [
-    ...new Set(requested.filter((r) => isAddressRecordType(r.type)).map((r) => r.name)),
+  const servesTheName = (type: string) => isAddressRecordType(type) || type === "CNAME";
+  const servedNames = [
+    ...new Set(requested.filter((r) => servesTheName(r.type)).map((r) => r.name)),
   ];
-  const addressSnapshot = (
+  const snapshot = (
     await Promise.all(
-      addressNames.map(async (name) =>
+      servedNames.map(async (name) =>
         (
           await Promise.all(
-            RECORD_TYPES.filter(isAddressRecordType).map(async (type) =>
+            RECORD_TYPES.filter(
+              (type) =>
+                isAddressRecordType(type) ||
+                // A CNAME over a CNAME is the ordinary same-type case below.
+                (type === "CNAME" &&
+                  requested.some((r) => r.name === name && isAddressRecordType(r.type))),
+            ).map(async (type) =>
               (await listRecordsFn(ctx.token, ctx.zoneId, type, name)).map((r) => ({
                 name,
                 type,
@@ -146,14 +158,17 @@ export async function applySessionRecords(
       ),
     )
   ).flat();
-  if (hasAddressRecordConflict(requested, addressSnapshot)) {
+  const inTheWay = (record: (typeof snapshot)[number]) =>
+    record.type === "CNAME" ||
+    hasAddressRecordConflict(requested, [record]) ||
+    requested.some((r) => r.name === record.name && r.type === "CNAME");
+  if (snapshot.some(inTheWay)) {
     return {
       allLive: false,
       results: records.map((rec, i) => {
         const wanted = requested[i]!;
-        const atName = addressSnapshot.filter((r) => r.name === wanted.name);
-        const foreign = isAddressRecordType(rec.type)
-          ? atName.find((record) => hasAddressRecordConflict(requested, [record]))
+        const foreign = servesTheName(rec.type)
+          ? snapshot.find((record) => record.name === wanted.name && inTheWay(record))
           : undefined;
         return {
           type: rec.type,

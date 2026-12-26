@@ -15,8 +15,11 @@
 // The no-clobber write: IONOS keys records one by one (`id`), and this module
 // only ever CREATES one (`POST /v1/zones/{zoneId}/records`). It never sends the
 // zone PATCH (which "replaces all records of the same name and type"), the zone
-// PUT (which "replaces all records in the zone"), a record PUT or a DELETE, so
-// a record already in the zone keeps its value and TTL.
+// PUT (which "replaces all records in the zone") or a record PUT, so a record
+// already in the zone keeps its value and TTL. Its ONE delete is the rollback:
+// when a later create of the same apply fails, it removes, by the id IONOS
+// returned for it, each record this apply itself created, and never an id the
+// zone held before the apply.
 import { domainToASCII } from "node:url";
 
 import { apexOf } from "./apex.ts";
@@ -70,9 +73,10 @@ const CONTENT_VALUE = /^[\x20-\x7E]{1,4096}$/;
  * - `unreadable`   the zone answered, but not in a shape we can read with confidence.
  * - `conflict`     existing records would be changed or contradicted.
  * - `expired`      the session expired before the first write was sent.
- * - `write`        a write failed in transit, was refused, failed with a
- *                  server error, or failed after an earlier write had landed.
- *                  The zone may have been partly updated.
+ * - `write`        a write failed in transit, was refused or failed with a
+ *                  server error, or failed after an earlier write had landed
+ *                  and the rollback could not remove every record this apply
+ *                  created (the outcome's `landed` names the ones left).
  */
 export type IonosStage =
   | "records"
@@ -201,6 +205,12 @@ const zZoneList = z.array(
 // GET /v1/zones/{zoneId} 200 body: a `customer-zone` whose `records` are
 // `record-response`s ({ id, name, rootName, type, content, ttl, prio, disabled, ... }).
 const zCustomerZone = z.object({ records: z.array(z.unknown()) });
+/** A record id as IONOS hands it out (a UUID in the document's examples):
+ * the only form the rollback puts into a DELETE path. */
+const IONOS_RECORD_ID = /^[A-Za-z0-9-]{1,64}$/;
+// POST /v1/zones/{zoneId}/records 201 body: the created `record-response`s, one
+// per record sent (this module sends one).
+const zCreatedRecords = z.array(z.object({ id: z.string().regex(IONOS_RECORD_ID) })).length(1);
 const zExistingRecord = z.object({
   name: z.string(),
   type: z.string(),
@@ -412,8 +422,17 @@ export function planIonosWrite(
 }
 
 /** What the apply did: how many records it created (0 when every record was
- * already present), or the fixed-stage error it stopped on. Never throws. */
-export type IonosApplyOutcome = { ok: true; written: number } | { ok: false; error: IonosError };
+ * already present), or the fixed-stage error it stopped on. Never throws.
+ *
+ * On a failure, `landed` holds the indices (into the requested records) of the
+ * records this apply created that are still in the zone: their create landed
+ * and the rollback could not remove them (a delete that failed, or a create
+ * whose answer carried no id we could use). It is empty when nothing of ours
+ * is left, and then the error's stage is the one the failed request itself
+ * earned, exactly as if it had been the first write: a 429 is `rate_limited`
+ * again, a 401 `credentials`. Only a non-empty `landed` makes it `write`. */
+export type IonosApplyOutcome =
+  { ok: true; written: number } | { ok: false; error: IonosError; landed: number[] };
 
 /**
  * Find the zone, read it, refuse a conflict, then create only the missing
@@ -424,14 +443,22 @@ export type IonosApplyOutcome = { ok: true; written: number } | { ok: false; err
  *   - GET  /v1/zones/{zoneId}           the zone with every record.
  *   - POST /v1/zones/{zoneId}/records   create records, body an array of
  *     `record`; 201 with the created `record-response`s.
- * The zone PATCH and PUT (both replace records), the record PUT and DELETE are
- * never called.
+ *   - DELETE /v1/zones/{zoneId}/records/{recordId}   the rollback only: 200.
+ * The zone PATCH and PUT (both replace records) and the record PUT are never
+ * called.
  *
  * Writes go one record per request (an array of one), so a refusal names the
- * record it stopped on and nothing after it is sent. Once one has landed, any
- * later failure is the terminal `write` stage (the zone may be partly
- * updated), never a retryable one. A full Amazon SES set (seven records) costs
- * two reads and seven writes, far inside IONOS's 1200 requests per key per hour.
+ * record it stopped on and nothing after it is sent. When a create fails after
+ * earlier ones landed, those are deleted again by the ids IONOS returned for
+ * them (newest first), so a failed apply leaves the zone as it found it. An id
+ * the zone held before the apply is never deleted, whatever a create answered.
+ * Only when a delete fails (or a create answered no usable id) does the apply
+ * end in the terminal `write` stage with `landed` naming what is left; a 404
+ * on a delete means the record is already gone. A create that failed in
+ * transit or with a server error may still have landed with no id we know:
+ * it is never deleted, the same as when the first write fails that way. A full
+ * Amazon SES set (seven records) costs two reads and seven writes (and, at
+ * worst, six deletes), far inside IONOS's 1200 requests per key per hour.
  *
  * Every request and response shape here is read from the OpenAPI document and
  * pinned, with the document's own example bodies as fixtures, by
@@ -486,6 +513,13 @@ export async function applyIonosRecords(
   }
   const url = (path: string) => new URL(`${IONOS_DNS_PATH}${path}`, IONOS_API_ORIGIN);
 
+  /** Every record id the zone held before this apply wrote anything, as text
+   * (a string or a number id alike): the ids the rollback must never delete.
+   * `existingIdsKnown` stays true only while every record read carried one;
+   * a record without a readable id could be any id, so then the rollback
+   * deletes nothing and names every record it created. */
+  const existingIds = new Set<string>();
+  let existingIdsKnown = true;
   async function readZone(zone: IonosZone): Promise<IonosExistingRecord[]> {
     let response: Response;
     try {
@@ -498,18 +532,75 @@ export async function applyIonosRecords(
     }
     const body = zCustomerZone.safeParse(await json("unreadable", response));
     if (!body.success) throw new IonosError("unreadable");
+    for (const record of body.data.records) {
+      const id = (record as { id?: unknown } | null)?.id;
+      if (typeof id === "string" || typeof id === "number") existingIds.add(String(id));
+      else existingIdsKnown = false;
+    }
     return normalizeIonosZone(body.data.records, zone.name);
   }
 
-  let written = 0;
+  /** The id IONOS gave the one record a create answered with, or null when the
+   * answer does not carry one we can use (the record still landed). */
+  async function createdId(response: Response): Promise<string | null> {
+    let body: unknown;
+    try {
+      body = await response.json();
+    } catch {
+      return null;
+    }
+    const parsed = zCreatedRecords.safeParse(body);
+    return parsed.success ? parsed.data[0]!.id : null;
+  }
+
+  /** Records this apply created, in order: the requested record's index and
+   * the id IONOS returned for it. The ONLY records the rollback may delete. */
+  const created: Array<{ index: number; id: string | null }> = [];
+
+  /** Whether the rollback may delete this create by its id: the provider
+   * answered one we can use, the zone read named every record it held by id,
+   * this id is none of those, and no other create of this apply was answered
+   * with the same id (two records behind one id cannot both be removed by it,
+   * and the second delete's 404 would claim they were). */
+  function deletable(record: { id: string | null }): record is { id: string } {
+    return (
+      record.id !== null &&
+      existingIdsKnown &&
+      !existingIds.has(String(record.id)) &&
+      created.filter((other) => other.id === record.id).length === 1
+    );
+  }
+
+  /** Delete what this apply created, newest first, by the ids IONOS returned.
+   * Returns the indices of the records still in the zone, sorted. */
+  async function rollback(zone: IonosZone): Promise<number[]> {
+    const left: number[] = [];
+    for (const record of [...created].reverse()) {
+      if (!deletable(record)) {
+        left.push(record.index);
+        continue;
+      }
+      try {
+        await request(
+          "write",
+          url(`/zones/${encodeURIComponent(zone.id)}/records/${encodeURIComponent(record.id)}`),
+          { method: "DELETE" },
+        );
+      } catch (error) {
+        // Already gone (removed by hand, or never served): nothing of ours left.
+        if (error instanceof IonosError && error.status === 404) continue;
+        left.push(record.index);
+      }
+    }
+    return left.sort((a, b) => a - b);
+  }
+
+  let zone: IonosZone | null = null;
   try {
     const domain = normalizeDomain(input.domain);
     ionosRecordBodies(domain, input.records);
 
-    const zone = resolveIonosZone(
-      domain,
-      await json("unreadable", await request("read", url("/zones"))),
-    );
+    zone = resolveIonosZone(domain, await json("unreadable", await request("read", url("/zones"))));
     ionosRecordBodies(domain, input.records, zone.name);
     const existing = await readZone(zone);
     const toWrite = planIonosWrite(domain, input.records, zone.name, existing);
@@ -521,20 +612,30 @@ export async function applyIonosRecords(
       // Two requested records that write the same body go out once.
       if (sent.some((seen) => sameBody(seen, body))) continue;
       sent.push(body);
-      await request("write", url(`/zones/${encodeURIComponent(zone.id)}/records`), {
-        method: "POST",
-        body: JSON.stringify([body]),
-      });
-      written++;
+      const response = await request(
+        "write",
+        url(`/zones/${encodeURIComponent(zone.id)}/records`),
+        {
+          method: "POST",
+          body: JSON.stringify([body]),
+        },
+      );
+      created.push({ index: input.records.indexOf(record), id: await createdId(response) });
     }
-    return { ok: true, written };
+    return { ok: true, written: created.length };
   } catch (error) {
     // Every provider failure is already a fixed-stage IonosError. Anything else
     // is a defect in this function; it is replaced, never forwarded, so no
-    // exception raised while the credential was in scope leaves here. After a
-    // write has landed, no failure is retryable any more.
+    // exception raised while the credential was in scope leaves here. Records
+    // this apply created are removed again first; only one that stays makes the
+    // failure the terminal `write` stage.
     const stage = error instanceof IonosError ? error.stage : "write";
     const status = error instanceof IonosError ? error.status : undefined;
-    return { ok: false, error: new IonosError(written > 0 ? "write" : stage, status) };
+    const landed = zone !== null && created.length > 0 ? await rollback(zone) : [];
+    return {
+      ok: false,
+      error: new IonosError(landed.length > 0 ? "write" : stage, status),
+      landed,
+    };
   }
 }

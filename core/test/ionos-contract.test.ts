@@ -242,6 +242,15 @@ function mockIonos(
       state.push(...created);
       return reply(201, created);
     }
+    // DELETE /v1/zones/{zoneId}/records/{recordId}: 200 with no documented
+    // body, or 404 with `record-not-found-error`.
+    const one = new RegExp(`^/dns/v1/zones/${ZONE_ID}/records/([^/]+)$`).exec(url.pathname);
+    if (method === "DELETE" && one) {
+      const at = state.findIndex((record) => record.id === decodeURIComponent(one[1]!));
+      if (at < 0) return reply(404, DOC_ERROR_RECORD_NOT_FOUND);
+      state.splice(at, 1);
+      return new Response(null, { status: 200 });
+    }
     return reply(404, DOC_ERROR_RECORD_NOT_FOUND);
   }) as typeof fetch;
   return { fetcher, state, calls };
@@ -626,23 +635,44 @@ for (const [status, body, stage, outcomeName] of [
   });
 }
 
-for (const [status, body] of [
-  [401, DOC_ERROR_UNAUTHORIZED],
-  [403, DOC_ERROR_FORBIDDEN],
-  [429, []],
-  [500, DOC_ERROR_INTERNAL],
-  [502, []],
-  [503, []],
+for (const [status, body, stage] of [
+  [401, DOC_ERROR_UNAUTHORIZED, "credentials"],
+  [403, DOC_ERROR_FORBIDDEN, "scope"],
+  [429, [], "rate_limited"],
+  [500, DOC_ERROR_INTERNAL, "write"],
+  [502, [], "write"],
+  [503, [], "write"],
 ] as const) {
-  test(`a ${status} on the second create after one landed is the terminal write stage, never retryable`, async () => {
-    // user outcome: error (terminal), because the zone may already have changed.
-    const { fetcher, state } = mockIonos([], { override: failingWrites(status, body, 2) });
+  test(`a ${status} on the second create after one landed deletes the first by its documented id and answers ${stage}`, async () => {
+    // user outcome: as if the second create had been the first, because the
+    // documented DELETE removed the one that landed.
+    const { fetcher, state, calls } = mockIonos([], { override: failingWrites(status, body, 2) });
     const outcome = await apply([txt("a", "one"), txt("b", "two")], fetcher);
-    assert.equal(failure(outcome).stage, "write");
+    assert.equal(failure(outcome).stage, stage);
     assert.equal(failure(outcome).status, status);
-    assert.equal(state.length, 1, "the first record did land");
+    assert.ok(!outcome.ok);
+    assert.deepEqual(outcome.landed, []);
+    assert.deepEqual(
+      calls.filter((call) => call.method === "DELETE").map((call) => call.url.pathname),
+      [`${ZONE_PATH}/records/22af3414-abbe-9e11-5df5-66fbe8e33401`],
+    );
+    assert.equal(state.length, 0, "the first record was removed again");
   });
 }
+
+test("a documented 500 on the rollback delete leaves the terminal write stage and names the record left", async () => {
+  const failSecond = failingWrites(422, DOC_ERROR_RECORDS_LIMIT, 2);
+  const { fetcher, state } = mockIonos([], {
+    override: (call) =>
+      call.method === "DELETE" ? reply(500, DOC_ERROR_INTERNAL) : failSecond(call),
+  });
+  const outcome = await apply([txt("a", "one"), txt("b", "two")], fetcher);
+  assert.equal(failure(outcome).stage, "write");
+  assert.ok(!outcome.ok);
+  assert.deepEqual(outcome.landed, [0]);
+  assert.equal(state.length, 1, "the first record is still in the zone");
+  assertNoLeak(outcome, "INTERNAL_SERVER_ERROR", "RECORDS_LIMIT_EXCEEDED");
+});
 
 test("a documented zone read answering the wrong shape is the unreadable stage", async () => {
   const { fetcher } = mockIonos([], {

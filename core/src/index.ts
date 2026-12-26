@@ -12,6 +12,9 @@ export * from "./recipes.ts";
 // The Domain Connect template registry recipes.ts matches over — data only.
 export * from "./domain-connect-templates.ts";
 export { verifyRecord, verifyRecords, type VerifyDeps } from "./verify.ts";
+// Where an "absent" record went instead (a doubled name, the wrong type, a name
+// already taken). Explanation only, never an input to a verify verdict.
+export * from "./misplaced-record.ts";
 // Post-verify TLS-issuance advisories (CAA + stale `_acme-challenge`), read
 // through verify.ts's own resolver path. Advice about the step AFTER ours —
 // never an input to a verify verdict.

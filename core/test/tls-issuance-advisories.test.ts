@@ -182,6 +182,16 @@ test("a delegated `_acme-challenge` CNAME is a stale-challenge warning quoting t
   assert.deepEqual(out[0]!.evidence, ["CNAME www.customer.com.acme.old-vendor.net"]);
 });
 
+test("a challenge record the session itself asks for is not a leftover, so nobody is told to remove it", async () => {
+  const challenge = "_acme-challenge.www.customer.com";
+  const out = await detectTlsIssuanceAdvisories(
+    [CNAME_WWW, { type: "CNAME", fqdn: challenge, expect: "www.acme.integrator.app" }],
+    "letsencrypt.org",
+    depsFor({ cname: { [challenge]: ["www.acme.integrator.app"] } }, "customer.com"),
+  );
+  assert.deepEqual(out, []);
+});
+
 test("a leftover DNS-01 TXT token is a stale-challenge warning quoting the token verbatim", async () => {
   const token = "gfj9Xq_Ro8m1WQ4nxZoQZsgLHPjFwx2Jgd7T4C5N0Ns";
   const out = await detectTlsIssuanceAdvisories(
@@ -191,6 +201,46 @@ test("a leftover DNS-01 TXT token is a stale-challenge warning quoting the token
   );
   assert.deepEqual(codes(out), ["stale_acme_challenge"]);
   assert.deepEqual(out[0]!.evidence, [token]);
+});
+
+test("a wildcard that answers for every name is nobody's leftover: no warning for its TXT or its CNAME", async () => {
+  const challenge = "_acme-challenge.www.customer.com";
+  const probe = "_dodomain-wildcard-probe.www.customer.com";
+  const spf = [["v=spf1 -all"]];
+  assert.deepEqual(
+    await detectTlsIssuanceAdvisories(
+      [CNAME_WWW],
+      null,
+      depsFor({ txt: { [challenge]: spf, [probe]: spf } }, "customer.com"),
+    ),
+    [],
+  );
+  const shop = ["shops.old-builder.net"];
+  assert.deepEqual(
+    await detectTlsIssuanceAdvisories(
+      [CNAME_WWW],
+      null,
+      depsFor({ cname: { [challenge]: shop, [probe]: shop } }, "customer.com"),
+    ),
+    [],
+  );
+});
+
+test("a real leftover token next to a wildcard with another value still warns", async () => {
+  const out = await detectTlsIssuanceAdvisories(
+    [CNAME_WWW],
+    null,
+    depsFor(
+      {
+        txt: {
+          "_acme-challenge.www.customer.com": [["leftover-token"]],
+          "_dodomain-wildcard-probe.www.customer.com": [["v=spf1 -all"]],
+        },
+      },
+      "customer.com",
+    ),
+  );
+  assert.deepEqual(codes(out), ["stale_acme_challenge"]);
 });
 
 test("CAA and ACME advisories for one host are both reported, CAA first", async () => {

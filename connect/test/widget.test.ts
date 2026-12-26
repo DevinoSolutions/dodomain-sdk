@@ -95,7 +95,7 @@ test("locale option rides the iframe URL, names the frame in that language and t
   const iframe = iframeEl();
   assert.ok(iframe?.src.includes("embed=1"));
   assert.ok(iframe?.src.includes("&locale=fr-CA"));
-  assert.equal(iframe?.getAttribute("title"), "Connecter votre domaine");
+  assert.equal(iframe?.getAttribute("aria-label"), "Connecter votre domaine");
   // The fallback URL carries the language but none of the embed params.
   iframe?.dispatchEvent(new Event("error"));
   assert.equal(hostedUrl, `${HOSTED_ORIGIN}/connect/t1?locale=fr-CA`);
@@ -106,7 +106,7 @@ test("no locale option ⇒ no locale param and the English frame name (back-comp
   const handle = showDoDomain({ token: "t1", loadTimeoutMs: 5_000, locale: "  " });
   const iframe = iframeEl();
   assert.ok(!iframe?.src.includes("locale="));
-  assert.equal(iframe?.getAttribute("title"), "Connect your domain");
+  assert.equal(iframe?.getAttribute("aria-label"), "Connect your domain");
   handle.close();
 });
 

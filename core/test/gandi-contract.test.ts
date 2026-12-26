@@ -418,6 +418,89 @@ test("a 404 on the domain info is the ownership stage (user outcome not_in_accou
   assert.equal(failure(await apply([txt("@", "x")], fetcher)).stage, "ownership");
 });
 
+for (const [status, stage, outcomeName] of [
+  [400, "ownership", "not_in_account"],
+  [404, "ownership", "not_in_account"],
+  [408, "read", "retry"],
+  [401, "credentials", "key_refused"],
+  [403, "scope", "scope_missing"],
+  [429, "rate_limited", "rate_limited"],
+  [500, "read", "retry"],
+  [502, "read", "retry"],
+  [503, "read", "retry"],
+  [504, "read", "retry"],
+] as const) {
+  test(`a ${status} on the domain info is the ${stage} stage (user outcome ${outcomeName}) and nothing else is called`, async () => {
+    const { fetcher, calls } = mockGandi([], {
+      override: (call) =>
+        call.url.pathname === LIVEDNS
+          ? reply(status, mockGandiError(status, "MOCK", "x"))
+          : undefined,
+    });
+    const outcome = await apply([txt("@", "x")], fetcher);
+    assert.equal(failure(outcome).stage, stage);
+    assert.equal(failure(outcome).status, status);
+    assert.equal(calls.length, 1);
+  });
+}
+
+test("a domain info or record list body cut off in transit is the read stage (retry); a body that is not JSON stays unreadable", async () => {
+  const cutOff = () =>
+    new Response(
+      new ReadableStream({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode('{"fqdn":'));
+          controller.error(new TypeError("terminated"));
+        },
+      }),
+      { status: 200, headers: { "Content-Type": "application/json" } },
+    );
+  for (const path of [LIVEDNS, `${LIVEDNS}/records`]) {
+    const cut = await apply(
+      [txt("@", "x")],
+      mockGandi([], { override: (call) => (call.url.pathname === path ? cutOff() : undefined) })
+        .fetcher,
+    );
+    assert.equal(failure(cut).stage, "read", path);
+    const garbled = await apply(
+      [txt("@", "x")],
+      mockGandi([], {
+        override: (call) =>
+          call.url.pathname === path
+            ? new Response("<html>MOCK</html>", { status: 200 })
+            : undefined,
+      }).fetcher,
+    );
+    assert.equal(failure(garbled).stage, "unreadable", path);
+  }
+});
+
+test("a 304 on the domain info is never read as a domain outside the account", async () => {
+  const { fetcher } = mockGandi([], {
+    override: (call) =>
+      call.url.pathname === LIVEDNS ? new Response(null, { status: 304 }) : undefined,
+  });
+  assert.equal(failure(await apply([txt("@", "x")], fetcher)).stage, "read");
+});
+
+test("a domain info request that times out or fails in transit is the read stage (user outcome retry), never ownership", async () => {
+  for (const thrown of [
+    new DOMException("The operation was aborted due to timeout", "TimeoutError"),
+    new TypeError("fetch failed"),
+  ]) {
+    const { fetcher, calls } = mockGandi([], {
+      override: (call) => {
+        if (call.url.pathname === LIVEDNS) throw thrown;
+        return undefined;
+      },
+    });
+    const outcome = await apply([txt("@", "x")], fetcher);
+    assert.equal(failure(outcome).stage, "read");
+    assert.equal(failure(outcome).status, undefined);
+    assert.equal(calls.length, 1);
+  }
+});
+
 test("a record list page past the last is the documented empty list and ends the read", async () => {
   // 100 rrsets fill page 1; the documented behaviour for page 2 is an empty list.
   const filler: Rrset[] = Array.from({ length: 100 }, (_, i) => ({
@@ -777,7 +860,7 @@ test("an error body that echoes the token and a transport error that names it le
     throw new Error(`connect ECONNRESET while sending Authorization: Bearer ${MOCK_TOKEN}`);
   }) as unknown as typeof fetch;
   const outcome = await apply([txt("@", "x")], transport);
-  assert.equal(failure(outcome).stage, "ownership");
+  assert.equal(failure(outcome).stage, "read");
   assertNoLeak(outcome, "ECONNRESET");
 });
 

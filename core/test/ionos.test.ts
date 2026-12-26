@@ -3,7 +3,9 @@
 // document (developer.hosting.ionos.com/docs/dns, "DNS API" 1.0.2): zones as
 // `[{ id, name, type }]`, a customer zone as `{ id, name, type, records: [...] }`
 // with full record names, POST /v1/zones/{zoneId}/records taking an array and
-// answering 201 with the created records, and errors as `[{ code, message }]`.
+// answering 201 with the created records, DELETE
+// /v1/zones/{zoneId}/records/{recordId} answering 200 (the rollback's one
+// call), and errors as `[{ code, message }]`.
 // No request leaves the process and no IONOS account exists yet.
 import assert from "node:assert/strict";
 import { test } from "node:test";
@@ -128,12 +130,21 @@ function mockIonos(
       state.push(...created);
       return Response.json(created, { status: 201 });
     }
+    const one = new RegExp(`^/dns/v1/zones/${ZONE_ID}/records/([^/]+)$`).exec(url.pathname);
+    if (method === "DELETE" && one) {
+      const at = state.findIndex((r) => r.id === decodeURIComponent(one[1]!));
+      if (at < 0) return ionosError(404, "RECORD_NOT_FOUND", "Record does not exist.");
+      state.splice(at, 1);
+      return new Response(null, { status: 200 });
+    }
     return ionosError(404, "NOT_FOUND");
   }) as typeof fetch;
   return { fetcher, state, calls };
 }
 
 const writes = (calls: MockCall[]) => calls.filter((call) => call.method !== "GET");
+const posts = (calls: MockCall[]) => calls.filter((call) => call.method === "POST");
+const deletes = (calls: MockCall[]) => calls.filter((call) => call.method === "DELETE");
 
 // ── record bodies ───────────────────────────────────────────────────────────
 
@@ -491,20 +502,29 @@ test("a 429 before any write is rate_limited, so the customer may try again", as
   ]);
 });
 
-test("a 429 after a write landed is reported as the terminal write stage, never as retryable", async () => {
-  let posts = 0;
+test("a 429 after two writes landed deletes both by their ids and answers rate_limited, as if nothing was written", async () => {
+  let n = 0;
   const mock = mockIonos([], {
     override: (call) =>
-      call.method === "POST" && ++posts === 3 ? new Response(null, { status: 429 }) : undefined,
+      call.method === "POST" && ++n === 3 ? new Response(null, { status: 429 }) : undefined,
   });
   const outcome = await applyIonosRecords(
     { credentials, domain: "customer.com", records: SES_SET, expiresAt: inAnHour() },
     mock.fetcher,
   );
-  assert.deepEqual(outcome.ok ? null : [outcome.error.stage, outcome.error.status], ["write", 429]);
+  assert.equal(outcome.ok, false);
+  if (outcome.ok) return;
+  // Nothing of ours is left, so the 429 is retryable again.
+  assert.deepEqual([outcome.error.stage, outcome.error.status], ["rate_limited", 429]);
+  assert.deepEqual(outcome.landed, []);
   // Two landed, the third was refused, nothing after it was sent.
-  assert.equal(mock.state.length, 2);
-  assert.equal(writes(mock.calls).length, 3);
+  assert.equal(posts(mock.calls).length, 3);
+  // The two creates are deleted, newest first, by the ids IONOS returned.
+  assert.deepEqual(
+    deletes(mock.calls).map((call) => call.url.pathname),
+    [`/dns/v1/zones/${ZONE_ID}/records/rec-2`, `/dns/v1/zones/${ZONE_ID}/records/rec-1`],
+  );
+  assert.deepEqual(mock.state, []);
 });
 
 test("a refused first create (400 INVALID_RECORD) is the write stage with nothing landed", async () => {
@@ -521,11 +541,11 @@ test("a refused first create (400 INVALID_RECORD) is the write stage with nothin
   assert.equal(mock.state.length, 0);
 });
 
-test("a records limit (422 RECORDS_LIMIT_EXCEEDED) mid-set is a partial write, reported as write", async () => {
-  let posts = 0;
+test("a records limit (422 RECORDS_LIMIT_EXCEEDED) mid-set is rolled back and reported as a write that changed nothing", async () => {
+  let n = 0;
   const mock = mockIonos([], {
     override: (call) =>
-      call.method === "POST" && ++posts === 2
+      call.method === "POST" && ++n === 2
         ? ionosError(422, "RECORDS_LIMIT_EXCEEDED", "Maximum limit of DNS records reached.")
         : undefined,
   });
@@ -533,8 +553,230 @@ test("a records limit (422 RECORDS_LIMIT_EXCEEDED) mid-set is a partial write, r
     { credentials, domain: "customer.com", records: SES_SET, expiresAt: inAnHour() },
     mock.fetcher,
   );
-  assert.deepEqual(outcome.ok ? null : [outcome.error.stage, outcome.error.status], ["write", 422]);
-  assert.equal(mock.state.length, 1);
+  assert.equal(outcome.ok, false);
+  if (outcome.ok) return;
+  // The same answer a refused FIRST create gets: write, nothing landed.
+  assert.deepEqual([outcome.error.stage, outcome.error.status], ["write", 422]);
+  assert.deepEqual(outcome.landed, []);
+  assert.equal(deletes(mock.calls).length, 1);
+  assert.equal(mock.state.length, 0);
+});
+
+test("a rollback delete that fails keeps the terminal write stage and names every record left", async () => {
+  let n = 0;
+  const mock = mockIonos([], {
+    override: (call) => {
+      if (call.method === "POST" && ++n === 4)
+        return ionosError(422, "RECORDS_LIMIT_EXCEEDED", "Maximum limit of DNS records reached.");
+      // The newest create's delete fails; the rest succeed.
+      if (call.method === "DELETE" && call.url.pathname.endsWith("/rec-3"))
+        return ionosError(500, "INTERNAL_SERVER_ERROR");
+      if (call.method === "DELETE" && call.url.pathname.endsWith("/rec-1"))
+        return new Response(null, { status: 502 });
+      return undefined;
+    },
+  });
+  const outcome = await applyIonosRecords(
+    { credentials, domain: "customer.com", records: SES_SET, expiresAt: inAnHour() },
+    mock.fetcher,
+  );
+  assert.equal(outcome.ok, false);
+  if (outcome.ok) return;
+  assert.deepEqual([outcome.error.stage, outcome.error.status], ["write", 422]);
+  // Indices into the requested records: the SPF (0) and the second DKIM CNAME
+  // (2) are still in the zone; the first DKIM CNAME (1) was removed.
+  assert.deepEqual(outcome.landed, [0, 2]);
+  assert.equal(deletes(mock.calls).length, 3, "every delete is tried, a failure stops none");
+  assert.deepEqual(
+    mock.state.map((r) => r.name),
+    ["customer.com", "abc2._domainkey.customer.com"],
+  );
+});
+
+test("the rollback never deletes a record the zone held before the apply, whatever a create answered", async () => {
+  const before = [
+    { name: "customer.com", type: "TXT", content: "google-site-verification=keep" },
+    { name: "www.customer.com", type: "CNAME", content: "customer.com" },
+  ];
+  let n = 0;
+  const mock = mockIonos(before, {
+    override: (call) => {
+      if (call.method !== "POST") return undefined;
+      n += 1;
+      // The first create lands, but its answer names a record that was already
+      // in the zone (rec-1); the second create lands normally; the third fails.
+      if (n === 1) {
+        mock.state.push({
+          ...mock.state[0]!,
+          id: "landed-1",
+          name: "customer.com",
+          content: "v=spf1 include:amazonses.com ~all",
+        });
+        return Response.json([{ ...mock.state[0]!, id: "rec-1" }], { status: 201 });
+      }
+      if (n === 3) return ionosError(422, "RECORDS_LIMIT_EXCEEDED");
+      return undefined;
+    },
+  });
+  const outcome = await applyIonosRecords(
+    { credentials, domain: "customer.com", records: SES_SET, expiresAt: inAnHour() },
+    mock.fetcher,
+  );
+  assert.equal(outcome.ok, false);
+  if (outcome.ok) return;
+  // The record whose id we cannot trust stays, and is named.
+  assert.equal(outcome.error.stage, "write");
+  assert.deepEqual(outcome.landed, [0]);
+  // Only the second create (an id IONOS returned for it) was deleted.
+  const deleted = deletes(mock.calls).map((call) => call.url.pathname.split("/").pop());
+  assert.equal(deleted.length, 1);
+  assert.equal(["rec-1", "rec-2"].includes(deleted[0]!), false);
+  // Both records from before the apply are untouched.
+  for (const record of before)
+    assert.ok(mock.state.some((r) => r.name === record.name && r.content === record.content));
+  assert.ok(mock.state.some((r) => r.id === "rec-1"));
+  assert.ok(mock.state.some((r) => r.id === "rec-2"));
+});
+
+test("a rollback beside existing records deletes only this apply's creates and leaves the rest as they were", async () => {
+  const mock = mockIonos(
+    [
+      { name: "customer.com", type: "TXT", content: "google-site-verification=keep" },
+      { name: "customer.com", type: "MX", content: "mx.mail.example", prio: 10 },
+    ],
+    {
+      override: (call) =>
+        call.method === "POST" && (call.body as Array<{ type: string }>)[0]!.type === "MX"
+          ? new Response(null, { status: 503 })
+          : undefined,
+    },
+  );
+  const before = structuredClone(mock.state);
+  const outcome = await applyIonosRecords(
+    { credentials, domain: "customer.com", records: SES_SET, expiresAt: inAnHour() },
+    mock.fetcher,
+  );
+  assert.equal(outcome.ok, false);
+  if (outcome.ok) return;
+  assert.deepEqual([outcome.error.stage, outcome.error.status, outcome.landed], ["write", 503, []]);
+  const deleted = deletes(mock.calls).map((call) => call.url.pathname.split("/").pop());
+  assert.equal(deleted.length, 5, "the five creates before the MX");
+  for (const record of before) assert.equal(deleted.includes(record.id), false);
+  assert.deepEqual(mock.state, before);
+});
+
+test("a create whose answer carries no usable id is never deleted, and is named as left", async () => {
+  let n = 0;
+  const mock = mockIonos([], {
+    override: (call) => {
+      if (call.method !== "POST") return undefined;
+      n += 1;
+      if (n === 1) {
+        mock.state.push({
+          ...(call.body as MockRecord[])[0]!,
+          id: "rec-x",
+          rootName: "customer.com",
+          ttl: 3600,
+          prio: 0,
+          disabled: false,
+          changeDate: "",
+        });
+        return new Response("not json", { status: 201 });
+      }
+      return n === 3 ? new Response(null, { status: 429 }) : undefined;
+    },
+  });
+  const outcome = await applyIonosRecords(
+    { credentials, domain: "customer.com", records: SES_SET, expiresAt: inAnHour() },
+    mock.fetcher,
+  );
+  assert.equal(outcome.ok, false);
+  if (outcome.ok) return;
+  assert.deepEqual(
+    [outcome.error.stage, outcome.error.status, outcome.landed],
+    ["write", 429, [0]],
+  );
+  assert.equal(deletes(mock.calls).length, 1);
+  assert.deepEqual(
+    mock.state.map((r) => r.id),
+    ["rec-x"],
+  );
+});
+
+test("a 404 on a rollback delete means the record is already gone, so nothing of ours is left", async () => {
+  let n = 0;
+  const mock = mockIonos([], {
+    override: (call) => {
+      if (call.method === "POST" && ++n === 2) return ionosError(422, "RECORDS_LIMIT_EXCEEDED");
+      if (call.method === "DELETE") {
+        // The customer removed it by hand between the create and the rollback.
+        mock.state.splice(0, mock.state.length);
+        return ionosError(404, "RECORD_NOT_FOUND");
+      }
+      return undefined;
+    },
+  });
+  const outcome = await applyIonosRecords(
+    { credentials, domain: "customer.com", records: SES_SET, expiresAt: inAnHour() },
+    mock.fetcher,
+  );
+  assert.deepEqual(outcome.ok ? null : [outcome.error.stage, outcome.landed], ["write", []]);
+  assert.equal(deletes(mock.calls).length, 1);
+  assert.deepEqual(mock.state, []);
+});
+
+test("a zone record read without an id makes the rollback delete nothing: any create's id could be that record's", async () => {
+  let n = 0;
+  const mock = mockIonos([{ name: "customer.com", type: "TXT", content: "keep" }], {
+    override: (call) => {
+      if (call.method === "GET" && call.url.pathname === `/dns/v1/zones/${ZONE_ID}`)
+        return Response.json({
+          id: ZONE_ID,
+          name: "customer.com",
+          type: "NATIVE",
+          records: mock.state.map(({ id: _id, ...rest }) => rest),
+        });
+      return call.method === "POST" && ++n === 3
+        ? ionosError(422, "RECORDS_LIMIT_EXCEEDED")
+        : undefined;
+    },
+  });
+  const outcome = await applyIonosRecords(
+    { credentials, domain: "customer.com", records: SES_SET, expiresAt: inAnHour() },
+    mock.fetcher,
+  );
+  assert.deepEqual(outcome.ok ? null : [outcome.error.stage, outcome.landed], ["write", [0, 1]]);
+  assert.equal(deletes(mock.calls).length, 0);
+  assert.equal(mock.state.length, 3);
+});
+
+test("two creates answered with the same id are both named as left and neither is deleted", async () => {
+  let n = 0;
+  const mock = mockIonos([], {
+    override: (call) => {
+      if (call.method !== "POST") return undefined;
+      n += 1;
+      if (n === 3) return ionosError(422, "RECORDS_LIMIT_EXCEEDED");
+      const [sent] = call.body as Array<{ name: string; type: string; content: string }>;
+      mock.state.push({
+        ...sent!,
+        id: `stored-${n}`,
+        rootName: "customer.com",
+        ttl: 3600,
+        prio: 0,
+        disabled: false,
+        changeDate: "",
+      });
+      return Response.json([{ ...sent!, id: "same-id" }], { status: 201 });
+    },
+  });
+  const outcome = await applyIonosRecords(
+    { credentials, domain: "customer.com", records: SES_SET, expiresAt: inAnHour() },
+    mock.fetcher,
+  );
+  assert.deepEqual(outcome.ok ? null : [outcome.error.stage, outcome.landed], ["write", [0, 1]]);
+  assert.equal(deletes(mock.calls).length, 0);
+  assert.equal(mock.state.length, 2);
 });
 
 test("a domain this key's zones do not hold is ownership, and no zone is read", async () => {
@@ -604,7 +846,7 @@ test("no error, message or status ever carries the key or the provider's text", 
   assert.equal(outcome.error.cause, undefined);
 });
 
-test("only POST is ever sent as a write: never the zone PATCH or PUT, a record PUT or a DELETE", async () => {
+test("an apply that succeeds sends only POST as a write: never the zone PATCH or PUT, a record PUT or a DELETE", async () => {
   const mock = mockIonos([
     { name: "customer.com", type: "TXT", content: "google-site-verification=keep" },
   ]);

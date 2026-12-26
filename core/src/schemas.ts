@@ -750,6 +750,12 @@ export const zConnectionDnsDriftPayload = z.object({
   scope: z.literal("connection"),
   /** The expected records that no longer match on authoritative DNS. */
   records: z.array(z.object({ fqdn: z.string(), type: z.string() })),
+  /** ADDITIVE: the id of a newer connection of the same app and domain that asked
+   * for other values where the records above were, and whose own records answered
+   * when this event was made. Present = this connection is over, the domain is
+   * not: leave the domain on. Absent = we cannot tell
+   * (apps/web lib/replaced-connection.ts). */
+  replacedByConnectionId: z.string().optional(),
   /** ADDITIVE (T-18114): present, and `true`, only on an event for a sandbox
    * session (a reserved `.test` name, simulated, never metered). Absent on
    * every live session's event. */
@@ -2042,7 +2048,10 @@ export const zIonosApplyInput = z.object({
  * Every outcome the IONOS apply route answers 200 with: the same vocabulary as
  * SPACESHIP_APPLY_OUTCOMES, read the same way. `key_refused`: IONOS answered
  * 401. `scope_missing`: it answered 403. `not_in_account`: no zone this key
- * reaches holds the domain (or only a secondary one does).
+ * reaches holds the domain (or only a secondary one does). `partial`: a create
+ * failed after earlier ones landed and DoDomain could not remove every record
+ * it had just added (the response's `landed` names them); when it could, the
+ * failure is answered as if nothing had been written.
  */
 export const IONOS_APPLY_OUTCOMES = [
   "connected",
@@ -2056,9 +2065,16 @@ export const IONOS_APPLY_OUTCOMES = [
   "unreadable",
   "conflict",
   "error",
+  "partial",
 ] as const;
 export type IonosApplyOutcomeCode = (typeof IONOS_APPLY_OUTCOMES)[number];
-export const zIonosApplyResponse = z.object({ outcome: z.enum(IONOS_APPLY_OUTCOMES) });
+/** `landed` rides beside `partial` only: the indices, into the session's own
+ * requested records, of the records the apply added to the zone and could not
+ * remove again, so the page can name them. Indices only, never provider text. */
+export const zIonosApplyResponse = z.object({
+  outcome: z.enum(IONOS_APPLY_OUTCOMES),
+  landed: z.array(z.number().int().min(0).max(999)).max(100).optional(),
+});
 export type IonosApplyResponse = z.infer<typeof zIonosApplyResponse>;
 
 // ── /api/v1/sessions/:token/route53/apply ───────────────────────────────────
@@ -2192,7 +2208,10 @@ export const zNamecomApplyInput = z.object({
  * refused the username and token (401). `scope_missing`: name.com answered
  * 403, the account's "name.com API Access" setting is off (two-step
  * verification on). `not_in_account`: the domain is not in the account the
- * token belongs to.
+ * token belongs to. `partial`: a create failed after earlier ones landed and
+ * DoDomain could not remove every record it had just added (the response's
+ * `landed` names them); when it could, the failure is answered as if nothing
+ * had been written.
  */
 export const NAMECOM_APPLY_OUTCOMES = [
   "connected",
@@ -2206,9 +2225,16 @@ export const NAMECOM_APPLY_OUTCOMES = [
   "unreadable",
   "conflict",
   "error",
+  "partial",
 ] as const;
 export type NamecomApplyOutcomeCode = (typeof NAMECOM_APPLY_OUTCOMES)[number];
-export const zNamecomApplyResponse = z.object({ outcome: z.enum(NAMECOM_APPLY_OUTCOMES) });
+/** `landed` rides beside `partial` only: the indices, into the session's own
+ * requested records, of the records the apply added to the zone and could not
+ * remove again, so the page can name them. Indices only, never provider text. */
+export const zNamecomApplyResponse = z.object({
+  outcome: z.enum(NAMECOM_APPLY_OUTCOMES),
+  landed: z.array(z.number().int().min(0).max(999)).max(100).optional(),
+});
 export type NamecomApplyResponse = z.infer<typeof zNamecomApplyResponse>;
 
 // ── /api/v1/webhook-endpoints ───────────────────────────────────────────────

@@ -23,6 +23,27 @@ test("guideFor falls back to generic for unknown providers", () => {
   assert.ok(g.steps.length > 0);
 });
 
+// Their own help pages say so (Namecheap 9646 and 319, Squarespace 31119879125645
+// and 21222002826381, read 2026-12-25). Without it the panel refuses the record, or
+// it is saved and the old one keeps answering. Deleting these records can take a
+// website offline, so each note names exactly the records it is for.
+test("the Namecheap and Squarespace guides say what to delete first, and when to delete nothing", () => {
+  const [namecheap = ""] = guideFor("namecheap").notes ?? [];
+  assert.match(namecheap, /^Adding a CNAME on a subdomain, or an A record\?/);
+  assert.match(namecheap, /exactly the same Host/);
+  assert.match(namecheap, /Leave records with any other Host alone\.$/);
+
+  const [toDelete = "", toKeep = ""] = guideFor("squarespace").notes ?? [];
+  assert.match(
+    toDelete,
+    /^Adding an A or AAAA record for `www` or the bare domain, or a CNAME for `www`\?/,
+  );
+  assert.match(toDelete, /disconnects your Squarespace site from both `www` and the bare domain/);
+  assert.match(toDelete, /Keep your email records/);
+  assert.match(toKeep, /^For any other record, such as TXT, leave Squarespace Defaults in place\./);
+  assert.match(toKeep, /does not accept a CNAME on the bare domain/);
+});
+
 test("guideFor without a domain leaves %domain% tokens in place", () => {
   const g = guideFor("namecheap");
   assert.ok(g.dashboardUrl?.includes("%domain%"), "template token preserved when no domain given");

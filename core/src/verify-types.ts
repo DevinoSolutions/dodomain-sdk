@@ -42,6 +42,30 @@ export interface AddressRecordValue {
   value: string;
 }
 
+/**
+ * How a record that is absent at its own name turned out to be published after
+ * all (misplaced-record.ts, which owns the meaning of each word).
+ */
+export const MISPLACED_RECORD_KINDS = ["doubled_name", "wrong_type", "name_taken"] as const;
+
+export type MisplacedRecordKind = (typeof MISPLACED_RECORD_KINDS)[number];
+
+/** What IS published, and where, when the asked-for record is not. */
+export interface MisplacedRecord {
+  kind: MisplacedRecordKind;
+  /** The fully-qualified name the found record sits at. */
+  name: string;
+  /** The found record's type. */
+  type: RecordType;
+  /** The found record's value, verbatim. */
+  value: string;
+  /** The zone that owns the name: what the person opens at their DNS provider. */
+  zone: string;
+}
+
+/** A found record, "none" (nothing certain) or "unknown" (DNS did not answer). */
+export type MisplacedLookup = MisplacedRecord | "none" | "unknown";
+
 export interface VerificationResult {
   fqdn: string;
   type: string;
